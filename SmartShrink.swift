@@ -4,13 +4,18 @@ import ImageIO
 import CoreGraphics
 import CoreImage
 import UniformTypeIdentifiers
+import AVFoundation
+import CoreMedia
+import CoreVideo
+import AudioToolbox
 import Darwin
 
 // MARK: - Enums & Models
 
 enum MediaKind: Sendable {
-    case photo(isRAW: Bool)
+    case photo
     case video
+    case livePhotoMotion
 }
 
 enum VideoEncodeMode: String, CaseIterable, Identifiable {
@@ -68,6 +73,11 @@ struct MediaJob: Identifiable, Sendable {
         return false
     }
 
+    var isLivePhotoMotion: Bool {
+        if case .livePhotoMotion = kind { return true }
+        return false
+    }
+
     var savedText: String {
         guard origBytes > 0 else { return "" }
         if state == .skipped && newBytes == 0 {
@@ -104,6 +114,99 @@ func preserveFileTimestamps(from inputURL: URL, to outputURL: URL) {
     if let cDate = attrs[.creationDate] { newAttrs[.creationDate] = cDate }
     if let mDate = attrs[.modificationDate] { newAttrs[.modificationDate] = mDate }
     try? FileManager.default.setAttributes(newAttrs, ofItemAtPath: outputURL.path)
+}
+
+// MARK: - Source Metadata xattr (Non-Fatal on ExFAT/FAT32/SMB) & Symlink Helpers
+
+struct SourceInfoRecord: Codable, Sendable {
+    let origBytes: Int64
+    let origMtime: TimeInterval
+}
+
+enum SourceInfoXattr {
+    static let name = "com.smartshrink.sourceinfo"
+
+    /// Writes source file size and mtime into an extended attribute on the new output.
+    /// Failures on ExFAT, FAT32, SMB, or read-only metadata filesystems are strictly non-fatal.
+    @discardableResult
+    static func write(origURL: URL, origBytes: Int64, to outputURL: URL) -> Bool {
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: origURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let rec = SourceInfoRecord(origBytes: origBytes, origMtime: mtime)
+        guard let data = try? JSONEncoder().encode(rec) else { return false }
+        let res = data.withUnsafeBytes { rawBuf in
+            guard let ptr = rawBuf.baseAddress else { return Int32(-1) }
+            return setxattr(outputURL.path, name, ptr, data.count, 0, 0)
+        }
+        return res == 0
+    }
+
+    static func read(from outputURL: URL) -> SourceInfoRecord? {
+        let size = getxattr(outputURL.path, name, nil, 0, 0, 0)
+        guard size > 0 && size < 4096 else { return nil }
+        var buf = [UInt8](repeating: 0, count: size)
+        let got = getxattr(outputURL.path, name, &buf, size, 0, 0)
+        guard got == size else { return nil }
+        return try? JSONDecoder().decode(SourceInfoRecord.self, from: Data(buf))
+    }
+
+    /// Determines whether an existing `_shrunk` output is still up-to-date for `sourceURL`.
+    /// Uses recorded xattr (origBytes + origMtime) when present; otherwise falls back to
+    /// `out.mtime >= orig.mtime - 2.0` (never `>`, since SmartShrink copies mtime to outputs).
+    static func isOutputFresh(outputURL: URL, forSource sourceURL: URL, origBytes: Int64) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: outputURL.path),
+              let srcAttrs = try? fm.attributesOfItem(atPath: sourceURL.path),
+              let srcMtime = (srcAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
+            return false
+        }
+        if let rec = read(from: outputURL) {
+            return rec.origBytes == origBytes && abs(rec.origMtime - srcMtime) <= 2.0
+        }
+        guard let outAttrs = try? fm.attributesOfItem(atPath: outputURL.path),
+              let outMtime = (outAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
+            return false
+        }
+        return outMtime >= (srcMtime - 2.0)
+    }
+}
+
+/// Checks via `lstat()` whether `url` itself or any path component BELOW `root` is a symlink.
+/// Never compares `resolvingSymlinksInPath()` paths, so `/tmp` -> `/private/tmp` and `/var` -> `/private/var`
+/// are never falsely flagged as symlinks.
+func isSymlinkOrUnderSymlink(_ url: URL, root: URL?) -> Bool {
+    func isPathSymlink(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    if isPathSymlink(url.path) { return true }
+    guard let root else { return false }
+
+    let rootStd = root.standardizedFileURL.path
+    let fileStd = url.standardizedFileURL.path
+    let prefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
+    guard fileStd.hasPrefix(prefix) else { return false }
+
+    let rel = String(fileStd.dropFirst(prefix.count))
+    let comps = rel.split(separator: "/").map(String.init)
+    var current = rootStd
+    for comp in comps {
+        current = (current as NSString).appendingPathComponent(comp)
+        if isPathSymlink(current) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Computes a stable deduplication key using resolved real path + file resource identifier when available.
+func mediaDedupKey(for url: URL) -> String {
+    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+    if let resID = try? resolved.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier as? Data {
+        return "rid:" + resID.map { String(format: "%02x", $0) }.joined()
+    }
+    return "path:" + resolved.path.lowercased()
 }
 
 // MARK: - Thread-Safe Helpers for 10,000+ Scale
@@ -174,8 +277,92 @@ final class OutputPathAllocator: @unchecked Sendable {
     }
 }
 
-/// Moves skipped or errored originals into `<base>/<bucket>/<relative-subdir>/<filename>` without ever overwriting.
+struct MoveRecord: Sendable {
+    let batchID: Int
+    let origURL: URL
+    let destURL: URL
+    let bucket: String
+    let timestamp: Date
+}
+
+struct MoveBatch: Sendable {
+    let batchID: Int
+    var records: [MoveRecord]
+    var isUndone: Bool = false
+}
+
+/// Thread-safe move history supporting "復原上次搬移" (non-overwriting, single-use per batch).
+final class MoveHistoryStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var batches: [MoveBatch] = []
+
+    func record(batchID: Int, origURL: URL, destURL: URL, bucket: String) {
+        let rec = MoveRecord(batchID: batchID, origURL: origURL, destURL: destURL, bucket: bucket, timestamp: Date())
+        lock.lock()
+        if let idx = batches.firstIndex(where: { $0.batchID == batchID && !$0.isUndone }) {
+            batches[idx].records.append(rec)
+        } else {
+            batches.append(MoveBatch(batchID: batchID, records: [rec], isUndone: false))
+        }
+        lock.unlock()
+    }
+
+    var hasUndoableBatch: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return batches.contains { !$0.isUndone && !$0.records.isEmpty }
+    }
+
+    func undoLatestBatch() -> (restoredOrigURLs: [URL], restoredCount: Int, skippedConflicts: Int, failedCount: Int)? {
+        lock.lock()
+        guard let idx = batches.lastIndex(where: { !$0.isUndone && !$0.records.isEmpty }) else {
+            lock.unlock()
+            return nil
+        }
+        let records = batches[idx].records
+        batches[idx].isUndone = true
+        lock.unlock()
+
+        let fm = FileManager.default
+        var restoredURLs: [URL] = []
+        var restored = 0
+        var conflicts = 0
+        var failed = 0
+
+        for rec in records.reversed() {
+            guard fm.fileExists(atPath: rec.destURL.path) else {
+                failed += 1
+                continue
+            }
+            if fm.fileExists(atPath: rec.origURL.path) {
+                conflicts += 1
+                continue
+            }
+            do {
+                try fm.createDirectory(at: rec.origURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.moveItem(at: rec.destURL, to: rec.origURL)
+                restoredURLs.append(rec.origURL)
+                restored += 1
+            } catch {
+                failed += 1
+            }
+        }
+        return (restoredURLs, restored, conflicts, failed)
+    }
+
+    func reset() {
+        lock.lock()
+        batches.removeAll()
+        lock.unlock()
+    }
+}
+
+/// Moves skipped, errored, reviewed, or Live Photo originals into `<base>/<bucket>/<relative-subdir>/<filename>`
+/// using lock-protected atomic destination reservation so concurrent workers never collide or overwrite.
 enum FolderRouter {
+    private static let reserveLock = NSLock()
+    private static var reservedDestLowerPaths = Set<String>()
+
     static func relativeSubdir(for fileURL: URL, under rootFolderURL: URL?) -> String {
         guard let root = rootFolderURL?.standardizedFileURL else { return "" }
         let fileParent = fileURL.standardizedFileURL.deletingLastPathComponent().path
@@ -193,7 +380,7 @@ enum FolderRouter {
 
     static func moveIntoBucket(
         fileURL: URL,
-        bucket: String, // "untouched", "error", or "REVIEWED"
+        bucket: String, // "untouched", "error", "livephoto", or "REVIEWED"
         rootFolderURL: URL?,
         customOutputDir: URL?,
         referenceURL: URL? = nil
@@ -221,12 +408,23 @@ enum FolderRouter {
 
         let ext = fileURL.pathExtension
         let stem = fileURL.deletingPathExtension().lastPathComponent
+
+        reserveLock.lock()
         var dest = targetDir.appendingPathComponent(fileURL.lastPathComponent)
         var counter = 2
-        while fm.fileExists(atPath: dest.path) {
+        while fm.fileExists(atPath: dest.path) || reservedDestLowerPaths.contains(dest.standardizedFileURL.path.lowercased()) {
             let newName = ext.isEmpty ? "\(stem)_\(counter)" : "\(stem)_\(counter).\(ext)"
             dest = targetDir.appendingPathComponent(newName)
             counter += 1
+        }
+        let reservedKey = dest.standardizedFileURL.path.lowercased()
+        reservedDestLowerPaths.insert(reservedKey)
+        reserveLock.unlock()
+
+        defer {
+            reserveLock.lock()
+            reservedDestLowerPaths.remove(reservedKey)
+            reserveLock.unlock()
         }
 
         do {
@@ -258,108 +456,156 @@ final class IndexCursor: @unchecked Sendable {
     }
 }
 
-/// Tracks active HandBrakeCLI subprocess + temp files with a tiny crash-recovery journal
-/// so aborted, closed, crashed, or rebooted runs never leave unfinished temp files behind.
+/// OS-level single-instance lock using `flock()` (kernel automatically releases on crash/SIGKILL).
+/// Acquired ONLY in AppDelegate.applicationDidFinishLaunching — never in ShrinkViewModel.init() —
+/// so local unit tests never collide with a running SmartShrink.app.
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+final class SingleInstanceGuard {
+    static let shared = SingleInstanceGuard()
+    private var lockFD: Int32 = -1
+
+    private static var lockURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("SmartShrink/instance.lock")
+    }
+
+    func acquireLock() -> Bool {
+        if lockFD >= 0 { return true }
+        let fm = FileManager.default
+        let dir = Self.lockURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fd = Darwin.open(Self.lockURL.path, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { return false }
+        if posixFlock(fd, LOCK_EX | LOCK_NB) != 0 {
+            Darwin.close(fd)
+            return false
+        }
+        lockFD = fd
+        return true
+    }
+
+    func activateExistingInstance() {
+        guard let bid = Bundle.main.bundleIdentifier else { return }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) where app.processIdentifier != myPID {
+            app.activate(options: [.activateAllWindows])
+            break
+        }
+    }
+
+    func release() {
+        if lockFD >= 0 {
+            _ = posixFlock(lockFD, LOCK_UN)
+            Darwin.close(lockFD)
+            lockFD = -1
+        }
+    }
+}
+
+/// Tracks active HandBrakeCLI subprocess + per-worker exact temp-file slot files
+/// so aborted, closed, crashed, or rebooted runs clean ONLY explicitly registered temp files.
 final class ActiveProcessTracker: @unchecked Sendable {
     static let shared = ActiveProcessTracker()
     private let lock = NSLock()
     private var currentProcess: Process?
     private var activeTempFiles = Set<URL>()
-    private var journaledDirs = Set<String>()
+    private var ownedMountPoints = Set<URL>()
+    private var ownedTempDMGs = Set<URL>()
     private var cancelled = false
-    private var supportDirCreated = false
+
+    static let knownSlots = ["worker_0", "worker_1", "worker_2", "worker_3", "video"]
 
     private static let supportDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return base.appendingPathComponent("SmartShrink", isDirectory: true)
     }()
 
-    private static var journalURL: URL {
-        supportDir.appendingPathComponent("active_temps.json")
+    private static var slotsDir: URL {
+        supportDir.appendingPathComponent("slots", isDirectory: true)
     }
 
-    private func writeJournalDirsLocked() {
+    private func slotURL(for slot: String) -> URL {
+        Self.slotsDir.appendingPathComponent("\(slot).slot")
+    }
+
+    private func writeSlot(_ slot: String, path: String) {
         let fm = FileManager.default
-        if journaledDirs.isEmpty {
-            try? fm.removeItem(at: Self.journalURL)
-            if let contents = try? fm.contentsOfDirectory(atPath: Self.supportDir.path), contents.isEmpty {
-                try? fm.removeItem(at: Self.supportDir)
-                supportDirCreated = false
-            }
-            return
-        }
-        if !supportDirCreated {
-            try? fm.createDirectory(at: Self.supportDir, withIntermediateDirectories: true)
-            supportDirCreated = true
-        }
-        let dirs = Array(journaledDirs)
-        if let data = try? JSONEncoder().encode(dirs) {
-            try? data.write(to: Self.journalURL, options: .atomic)
-        }
+        try? fm.createDirectory(at: Self.slotsDir, withIntermediateDirectories: true)
+        let url = slotURL(for: slot)
+        try? Data(path.utf8).write(to: url, options: [])
     }
 
-    /// Sweeps any unfinished `.shrunk_tmp_` files recorded before a crash/reboot and stale DMG download rubbish.
+    private func clearSlot(_ slot: String) {
+        try? FileManager.default.removeItem(at: slotURL(for: slot))
+    }
+
+    func registerOwnedMount(mountPoint: URL, dmgURL: URL) {
+        lock.lock()
+        ownedMountPoints.insert(mountPoint)
+        ownedTempDMGs.insert(dmgURL)
+        lock.unlock()
+    }
+
+    func unregisterOwnedMount(mountPoint: URL, dmgURL: URL) {
+        lock.lock()
+        ownedMountPoints.remove(mountPoint)
+        ownedTempDMGs.remove(dmgURL)
+        lock.unlock()
+    }
+
+    /// Sweeps ONLY exact temp file paths recorded in this app's fixed worker slots
+    /// and ONLY DMG/mount points explicitly created by THIS instance.
+    /// Never deletes arbitrary `.shrunk_tmp_` files or foreign `hb_mount_*` directories.
     func cleanupLeftoversAndRubbish() {
         let fm = FileManager.default
-        // 1. Delete any unfinished `.shrunk_tmp_` files inside directories recorded in prior session's crash journal
-        let recordedEntries: [String] = {
-            lock.lock()
-            defer { lock.unlock() }
-            guard let data = try? Data(contentsOf: Self.journalURL),
-                  let entries = try? JSONDecoder().decode([String].self, from: data) else {
-                return []
+        // 1. Delete exact temp files recorded in prior crashed session's worker slot files
+        for slot in Self.knownSlots {
+            let sURL = slotURL(for: slot)
+            if let data = try? Data(contentsOf: sURL),
+               let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !path.isEmpty {
+                try? fm.removeItem(atPath: path)
             }
-            try? fm.removeItem(at: Self.journalURL)
-            if activeTempFiles.isEmpty {
-                journaledDirs.removeAll()
-            } else {
-                writeJournalDirsLocked()
-            }
-            return entries
-        }()
-
-        for entry in recordedEntries {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: entry, isDirectory: &isDir) {
-                if isDir.boolValue {
-                    if let items = try? fm.contentsOfDirectory(atPath: entry) {
-                        for name in items where name.hasPrefix(".") && name.contains(".shrunk_tmp_") {
-                            let fullPath = (entry as NSString).appendingPathComponent(name)
-                            try? fm.removeItem(atPath: fullPath)
-                        }
-                    }
-                } else if (entry as NSString).lastPathComponent.contains(".shrunk_tmp_") {
-                    // Backwards-compatible cleanup if an older journal recorded a direct temp file path
-                    try? fm.removeItem(atPath: entry)
+            try? fm.removeItem(at: sURL)
+        }
+        // Clean legacy active_temps.json file if present without scanning directories
+        let legacyJournal = Self.supportDir.appendingPathComponent("active_temps.json")
+        if let data = try? Data(contentsOf: legacyJournal),
+           let paths = try? JSONDecoder().decode([String].self, from: data) {
+            for p in paths {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: p, isDirectory: &isDir), !isDir.boolValue {
+                    try? fm.removeItem(atPath: p)
                 }
             }
+            try? fm.removeItem(at: legacyJournal)
+        }
+        // Remove empty slots dir if clean
+        if let contents = try? fm.contentsOfDirectory(atPath: Self.slotsDir.path), contents.isEmpty {
+            try? fm.removeItem(at: Self.slotsDir)
         }
 
-        // 2. Clean stale engine download DMGs / mount dirs in per-user temporaryDirectory
-        let tmpDir = fm.temporaryDirectory
-        if let entries = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil, options: []) {
-            for entry in entries {
-                let name = entry.lastPathComponent
-                if (name.hasPrefix("HandBrakeCLI-") && name.hasSuffix(".dmg")) || name.hasPrefix("hb_mount_") {
-                    if name.hasPrefix("hb_mount_") {
-                        let detach = Process()
-                        detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-                        detach.arguments = ["detach", entry.path, "-quiet", "-force"]
-                        try? detach.run()
-                        detach.waitUntilExit()
-                    }
-                    try? fm.removeItem(at: entry)
-                }
-            }
-        }
-
-        // 3. Remove empty SmartShrink support folder if nothing inside
+        // 2. Clean ONLY mounts and DMGs owned by THIS instance
         lock.lock()
-        if let contents = try? fm.contentsOfDirectory(atPath: Self.supportDir.path), contents.isEmpty {
-            try? fm.removeItem(at: Self.supportDir)
-            supportDirCreated = false
-        }
+        let mounts = Array(ownedMountPoints)
+        let dmgs = Array(ownedTempDMGs)
+        ownedMountPoints.removeAll()
+        ownedTempDMGs.removeAll()
         lock.unlock()
+
+        for mp in mounts {
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            detach.arguments = ["detach", mp.path, "-quiet", "-force"]
+            try? detach.run()
+            detach.waitUntilExit()
+            try? fm.removeItem(at: mp)
+        }
+        for dmg in dmgs {
+            try? fm.removeItem(at: dmg)
+        }
     }
 
     func resetCancel() {
@@ -368,36 +614,26 @@ final class ActiveProcessTracker: @unchecked Sendable {
         lock.unlock()
     }
 
-    func registerTempFile(_ url: URL) {
-        let dirPath = url.standardizedFileURL.deletingLastPathComponent().path
+    func registerTempFile(_ url: URL, slot: String) {
         lock.lock()
         activeTempFiles.insert(url)
-        if journaledDirs.insert(dirPath).inserted {
-            // Writes synchronously BEFORE the first temp file in this folder is created (100% crash-safe, O(folders) writes)
-            writeJournalDirsLocked()
-        }
         lock.unlock()
+        writeSlot(slot, path: url.path)
     }
 
-    func unregisterTempFile(_ url: URL) {
+    func unregisterTempFile(_ url: URL, slot: String) {
+        clearSlot(slot)
         lock.lock()
         activeTempFiles.remove(url)
-        if activeTempFiles.isEmpty && !journaledDirs.isEmpty {
-            journaledDirs.removeAll()
-            writeJournalDirsLocked()
-        }
         lock.unlock()
     }
 
     func registerVideoProcess(_ process: Process, tempFile: URL) {
-        let dirPath = tempFile.standardizedFileURL.deletingLastPathComponent().path
         lock.lock()
         currentProcess = process
         activeTempFiles.insert(tempFile)
-        if journaledDirs.insert(dirPath).inserted {
-            writeJournalDirsLocked()
-        }
         lock.unlock()
+        writeSlot("video", path: tempFile.path)
     }
 
     func clearVideoProcess() {
@@ -412,57 +648,81 @@ final class ActiveProcessTracker: @unchecked Sendable {
         return cancelled
     }
 
-    /// Terminates active subprocess & removes only half-written temp files while leaving caller's queue cache intact.
+    /// Signals pause immediately without blocking the main thread or deleting temp files while workers may still write.
+    /// Terminates active HandBrakeCLI on a background queue with SIGTERM -> timeout -> SIGKILL.
+    /// Each active worker cleans its own temp file and slot once it exits its write phase.
     func stopForPause() {
+        lock.lock()
+        cancelled = true
+        let proc = currentProcess
+        currentProcess = nil
+        lock.unlock()
+
+        if let proc {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard proc.isRunning else { return }
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(3.0)
+                while proc.isRunning && Date() < deadline {
+                    usleep(50_000) // 50ms poll on background queue only
+                }
+                if proc.isRunning {
+                    Darwin.kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+        }
+    }
+
+    func cancelAll(waitForBackground: Bool = false) {
         lock.lock()
         cancelled = true
         let proc = currentProcess
         let temps = Array(activeTempFiles)
         currentProcess = nil
-        activeTempFiles.removeAll()
-        journaledDirs.removeAll()
-        writeJournalDirsLocked()
         lock.unlock()
 
-        if let proc, proc.isRunning {
-            proc.terminate()
-            proc.waitUntilExit()
+        let stopProc = {
+            if let proc, proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(3.0)
+                while proc.isRunning && Date() < deadline {
+                    usleep(50_000)
+                }
+                if proc.isRunning {
+                    Darwin.kill(proc.processIdentifier, SIGKILL)
+                }
+            }
         }
-        for tmp in temps {
-            try? FileManager.default.removeItem(at: tmp)
-        }
-    }
 
-    func cancelAll() {
-        stopForPause()
-        cleanupLeftoversAndRubbish()
+        if waitForBackground {
+            stopProc()
+            for tmp in temps {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+            cleanupLeftoversAndRubbish()
+        } else {
+            DispatchQueue.global(qos: .userInitiated).async {
+                stopProc()
+            }
+        }
     }
 }
 
 enum LowSpaceRemovalResult: Sendable {
-    case deletedPermanently
-    case trashedOnly
-    case failedToRemove
+    case trashed
+    case failedToTrash
 }
 
-/// Safely removes a verified shrunk file's original in Low Space mode:
-/// moves to macOS Trash and attempts immediate permanent removal of ONLY that item.
+/// Safely moves a verified shrunk file's original to macOS Trash in Low Space mode.
+/// Never permanently deletes files, and never accesses or empties Trash.
 func removeOriginalForLowSpace(_ origURL: URL) -> LowSpaceRemovalResult {
     let fm = FileManager.default
-    guard fm.fileExists(atPath: origURL.path) else { return .deletedPermanently }
-    var trashedURL: NSURL?
+    guard fm.fileExists(atPath: origURL.path) else { return .failedToTrash }
     do {
-        try fm.trashItem(at: origURL, resultingItemURL: &trashedURL)
+        try fm.trashItem(at: origURL, resultingItemURL: nil)
+        return .trashed
     } catch {
-        return .failedToRemove
-    }
-    guard let target = trashedURL as URL? else { return .trashedOnly }
-    do {
-        try fm.removeItem(at: target)
-        return .deletedPermanently
-    } catch {
-        // macOS may block removing from ~/.Trash (TCC Full Disk Access)
-        return .trashedOnly
+        return .failedToTrash
     }
 }
 
@@ -470,7 +730,6 @@ func removeOriginalForLowSpace(_ origURL: URL) -> LowSpaceRemovalResult {
 
 struct PhotoProcessConfig: Sendable {
     let format: PhotoOutputFormat
-    let shrinkRAW: Bool
 }
 
 struct PhotoProcessOutcome: Sendable {
@@ -502,7 +761,7 @@ struct PhotoProcessOutcome: Sendable {
 }
 
 enum PhotoEngine {
-    // Shared non-caching CoreImage context for RAW & 10-bit HEIC rendering (prevents GPU/RAM bloat over 10k images)
+    // Shared non-caching CoreImage context for 10-bit HEIC rendering (prevents GPU/RAM bloat over 10k images)
     static let sharedCIContext: CIContext = CIContext(options: [
         .cacheIntermediates: false,
         .name: "SmartShrinkPhotoEngine"
@@ -513,10 +772,10 @@ enum PhotoEngine {
     static func process(
         inputURL: URL,
         origBytes: Int64,
-        isRAW: Bool,
         config: PhotoProcessConfig,
         allocator: OutputPathAllocator,
-        customOutputDir: URL?
+        customOutputDir: URL?,
+        slot: String = "worker_0"
     ) -> PhotoProcessOutcome {
         // Every single CoreFoundation / CGImage / CIImage allocation happens inside this autoreleasepool
         // and is deterministically freed to 0 bytes before returning.
@@ -534,9 +793,6 @@ enum PhotoEngine {
                 }
             } else {
                 // 1. Fast pre-decode skips for shrinking modes
-                if isRAW && !config.shrinkRAW {
-                    return PhotoProcessOutcome(state: .skipped, status: "Skipped (RAW disabled)", detectedSummary: "\(ext.uppercased()) RAW", chosenPreset: "", outputURL: nil, newBytes: 0)
-                }
                 if origBytes < 120_000 {
                     return PhotoProcessOutcome(state: .skipped, status: "Skipped (<120 KB)", detectedSummary: "Tiny image", chosenPreset: "", outputURL: nil, newBytes: 0)
                 }
@@ -563,21 +819,30 @@ enum PhotoEngine {
                 return PhotoProcessOutcome(state: .error, status: "Invalid dimensions", detectedSummary: "0×0", chosenPreset: "", outputURL: nil, newBytes: 0)
             }
 
-            // 2. Skip animated WebP / APNG / GIF / HEICS sequences
-            if imgCount > 1 {
-                let isAnimatedGIF = props[kCGImagePropertyGIFDictionary] != nil
-                let isAPNG = (props[kCGImagePropertyPNGDictionary] as? [CFString: Any])?[kCGImagePropertyAPNGDelayTime] != nil
-                let isAnimWebP = (props[kCGImagePropertyWebPDictionary] as? [CFString: Any])?[kCGImagePropertyWebPDelayTime] != nil
-                let isHEICS = props[kCGImagePropertyHEICSDictionary] != nil || ext == "gif" || ext == "heics"
-                if isAnimatedGIF || isAPNG || isAnimWebP || isHEICS {
-                    return PhotoProcessOutcome(state: .skipped, status: "Skipped (animated)", detectedSummary: "\(inW)×\(inH) • Animated", chosenPreset: "", outputURL: nil, newBytes: 0)
-                }
+            // 2. In shrink mode, skip ANY multi-frame image (TIFF, HEIF burst, GIF, APNG, WebP, HEICS)
+            //    so extra frames are never silently dropped.
+            if !isConvertHEICMode && imgCount > 1 {
+                return PhotoProcessOutcome(state: .skipped, status: "Skipped (multi-frame / burst)", detectedSummary: "\(inW)×\(inH) • \(imgCount) frames", chosenPreset: "", outputURL: nil, newBytes: 0)
             }
 
-            // 3. Protect HDR Gain Map on large HEICs (>5 MB) in shrink mode so Apple HDR highlights are never flattened
-            if !isConvertHEICMode && (ext == "heic" || ext == "heif") {
-                if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
-                    return PhotoProcessOutcome(state: .skipped, status: "Skipped (Apple HDR HEIC)", detectedSummary: "\(inW)×\(inH) • HDR Gain Map", chosenPreset: "", outputURL: nil, newBytes: 0)
+            // 3. In shrink mode, skip images carrying auxiliary data (HDR Gain Map, Depth/Disparity, Portrait Mattes)
+            if !isConvertHEICMode {
+                let auxTypes: [CFString] = [
+                    kCGImageAuxiliaryDataTypeHDRGainMap,
+                    kCGImageAuxiliaryDataTypeDepth,
+                    kCGImageAuxiliaryDataTypeDisparity,
+                    kCGImageAuxiliaryDataTypePortraitEffectsMatte,
+                    kCGImageAuxiliaryDataTypeSemanticSegmentationSkinMatte,
+                    kCGImageAuxiliaryDataTypeSemanticSegmentationHairMatte,
+                    kCGImageAuxiliaryDataTypeSemanticSegmentationTeethMatte,
+                    kCGImageAuxiliaryDataTypeSemanticSegmentationGlassesMatte,
+                    kCGImageAuxiliaryDataTypeSemanticSegmentationSkyMatte
+                ]
+                for aux in auxTypes {
+                    if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, aux) != nil {
+                        let label = (aux == kCGImageAuxiliaryDataTypeHDRGainMap) ? "HDR Gain Map" : "Depth/Auxiliary data"
+                        return PhotoProcessOutcome(state: .skipped, status: "Skipped (\(label))", detectedSummary: "\(inW)×\(inH) • \(label)", chosenPreset: "", outputURL: nil, newBytes: 0)
+                    }
                 }
             }
 
@@ -587,9 +852,9 @@ enum PhotoEngine {
             let exifDict = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
             let cameraModel = (tiffDict?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let userComment = (exifDict?[kCGImagePropertyExifUserComment] as? String) ?? ""
+            // Only treat as screenshot when EXIF UserComment explicitly says "Screenshot"
+            // (never downgrade normal PNGs just because they lack camera model/date).
             let isScreenshot = userComment.localizedCaseInsensitiveContains("Screenshot")
-                || (ext == "png" && cameraModel.isEmpty && inputURL.lastPathComponent.localizedCaseInsensitiveContains("screen"))
-                || (ext == "png" && cameraModel.isEmpty && exifDict?[kCGImagePropertyExifDateTimeOriginal] == nil)
 
             // Determine effective output format (protect real alpha transparency if user picked JPEG shrink)
             var targetFormat = config.format
@@ -610,16 +875,15 @@ enum PhotoEngine {
             }
 
             let tempURL = outDir.appendingPathComponent(".\(outURL.deletingPathExtension().lastPathComponent).shrunk_tmp_\(UUID().uuidString.prefix(6)).\(targetFormat.fileExtension)")
-            ActiveProcessTracker.shared.registerTempFile(tempURL)
+            ActiveProcessTracker.shared.registerTempFile(tempURL, slot: slot)
             defer {
-                ActiveProcessTracker.shared.unregisterTempFile(tempURL)
                 try? FileManager.default.removeItem(at: tempURL)
+                ActiveProcessTracker.shared.unregisterTempFile(tempURL, slot: slot)
             }
 
             let mp = Double(inW * inH) / 1_000_000.0
             let sourceTag: String
-            if isRAW { sourceTag = "\(ext.uppercased()) RAW" }
-            else if isScreenshot { sourceTag = "Screenshot \(ext.uppercased())" }
+            if isScreenshot { sourceTag = "Screenshot \(ext.uppercased())" }
             else if !cameraModel.isEmpty { sourceTag = "\(ext.uppercased()) • \(cameraModel)" }
             else { sourceTag = ext.uppercased() }
             let summary = String(format: "%d×%d (%.1fMP) • %@ • %d-bit", inW, inH, mp, sourceTag, depth)
@@ -628,8 +892,6 @@ enum PhotoEngine {
             let quality: Double
             if isConvertHEICMode {
                 quality = 0.92 // High-fidelity archival JPEG when converting back from HEIC
-            } else if isRAW {
-                quality = (targetFormat == .heic) ? 0.88 : 0.90
             } else if isScreenshot {
                 quality = (targetFormat == .heic) ? 0.82 : 0.84
             } else {
@@ -640,28 +902,25 @@ enum PhotoEngine {
             var presetLabel = ""
             var expectBakedOrientation = false
 
-            if isRAW || (depth > 8 && targetFormat == .heic && !hasAlphaProp) {
-                // RAW / 16-bit path: full sensor demosaic via CoreImage -> 10-bit Display P3 HEIC (or high-quality JPEG)
+            if depth > 8 && targetFormat == .heic && !hasAlphaProp {
+                // 16-bit raster path: CoreImage -> 10-bit Display P3 HEIC
                 expectBakedOrientation = true
                 if let ciImage = CIImage(contentsOf: inputURL, options: [.applyOrientationProperty: true, .cacheImmediately: false]) {
-                    if targetFormat == .heic {
-                        do {
-                            try sharedCIContext.writeHEIF10Representation(
-                                of: ciImage,
-                                to: tempURL,
-                                colorSpace: displayP3,
-                                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
-                            )
-                            encodeOK = true
-                            presetLabel = String(format: "HEIC 10-bit P3 q=%.0f%%", quality * 100)
-                        } catch {
-                            encodeOK = false
-                        }
+                    do {
+                        try sharedCIContext.writeHEIF10Representation(
+                            of: ciImage,
+                            to: tempURL,
+                            colorSpace: displayP3,
+                            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality]
+                        )
+                        encodeOK = true
+                        presetLabel = String(format: "HEIC 10-bit P3 q=%.0f%%", quality * 100)
+                    } catch {
+                        encodeOK = false
                     }
                     if !encodeOK {
-                        // Fallback via CGImage (handles RAW -> JPEG or unusual RAW formats)
-                        let targetCS = (targetFormat == .heic) ? displayP3 : sRGB
-                        if let cg = sharedCIContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: targetCS),
+                        // Fallback via CGImage
+                        if let cg = sharedCIContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: displayP3),
                            let dest = CGImageDestinationCreateWithURL(tempURL as CFURL, targetFormat.uti, 1, nil) {
                             var cleanMeta = normalizedOrientationMetadata(from: props)
                             cleanMeta[kCGImageDestinationLossyCompressionQuality] = quality
@@ -706,28 +965,17 @@ enum PhotoEngine {
                 return PhotoProcessOutcome(state: .error, status: "Failed encoding photo", detectedSummary: summary, chosenPreset: presetLabel, outputURL: nil, newBytes: 0)
             }
 
-            // 4. Verify output readability & exact resolution preservation
-            guard let vSrc = CGImageSourceCreateWithURL(tempURL as CFURL, srcOpts as CFDictionary),
-                  let vProps = CGImageSourceCopyPropertiesAtIndex(vSrc, 0, srcOpts as CFDictionary) as? [CFString: Any],
-                  let outW = vProps[kCGImagePropertyPixelWidth] as? Int,
-                  let outH = vProps[kCGImagePropertyPixelHeight] as? Int else {
+            // 4. Full pixel decode verification (never header-only) + dimensions + orientation + EXIF/GPS tolerances
+            let verifyError = verifyPhotoOutputFullDecode(
+                tempURL: tempURL,
+                origProps: props,
+                inW: inW,
+                inH: inH,
+                expectBakedOrientation: expectBakedOrientation
+            )
+            if let errMsg = verifyError {
                 allocator.release(outURL)
-                return PhotoProcessOutcome(state: .error, status: "Failed verifying output", detectedSummary: summary, chosenPreset: presetLabel, outputURL: nil, newBytes: 0)
-            }
-
-            let dimsMatch: Bool
-            if expectBakedOrientation {
-                // RAW sensors sometimes carry crop/margin differences of a few pixels vs raw sensor tags, or 90-deg rotation
-                let inPx = Double(inW * inH)
-                let outPx = Double(outW * outH)
-                dimsMatch = outW > 0 && outH > 0 && (abs(outPx - inPx) / max(1.0, inPx) < 0.08)
-            } else {
-                dimsMatch = (outW == inW && outH == inH)
-            }
-
-            guard dimsMatch else {
-                allocator.release(outURL)
-                return PhotoProcessOutcome(state: .error, status: "Resolution mismatch (\(outW)×\(outH))", detectedSummary: summary, chosenPreset: presetLabel, outputURL: nil, newBytes: 0)
+                return PhotoProcessOutcome(state: .error, status: errMsg, detectedSummary: summary, chosenPreset: presetLabel, outputURL: nil, newBytes: 0)
             }
 
             let newBytes = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
@@ -753,6 +1001,7 @@ enum PhotoEngine {
             }
 
             preserveFileTimestamps(from: inputURL, to: outURL)
+            SourceInfoXattr.write(origURL: inputURL, origBytes: origBytes, to: outURL)
 
             return PhotoProcessOutcome(
                 state: .done,
@@ -762,6 +1011,81 @@ enum PhotoEngine {
                 outputURL: outURL,
                 newBytes: newBytes
             )
+        }
+    }
+
+    /// Forces full pixel decoding (not header-only) inside an autoreleasepool and checks
+    /// dimensions, EXIF Orientation (absent == 1), DateTimeOriginal, and GPS coords within 1e-5°.
+    /// Returns `nil` when valid, or an error string if verification fails.
+    static func verifyPhotoOutputFullDecode(
+        tempURL: URL,
+        origProps: [CFString: Any],
+        inW: Int,
+        inH: Int,
+        expectBakedOrientation: Bool
+    ) -> String? {
+        return autoreleasepool {
+            let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let vSrc = CGImageSourceCreateWithURL(tempURL as CFURL, opts as CFDictionary),
+                  let vProps = CGImageSourceCopyPropertiesAtIndex(vSrc, 0, opts as CFDictionary) as? [CFString: Any],
+                  let outW = vProps[kCGImagePropertyPixelWidth] as? Int,
+                  let outH = vProps[kCGImagePropertyPixelHeight] as? Int else {
+                return "Failed verifying output header"
+            }
+
+            let dimsMatch = expectBakedOrientation
+                ? ((outW == inW && outH == inH) || (outW == inH && outH == inW))
+                : (outW == inW && outH == inH)
+            guard dimsMatch else {
+                return "Resolution mismatch (\(outW)×\(outH))"
+            }
+
+            // Force FULL pixel decode (catches truncated/corrupt compressed payloads)
+            let decodeOpts: [CFString: Any] = [
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let decoded = CGImageSourceCreateImageAtIndex(vSrc, 0, decodeOpts as CFDictionary),
+                  decoded.width == outW,
+                  decoded.height == outH,
+                  let pixelData = decoded.dataProvider?.data,
+                  CFDataGetLength(pixelData) > 0 else {
+                return "Failed full pixel decode"
+            }
+
+            // Orientation check (absent treated as 1)
+            let origOrient = (origProps[kCGImagePropertyOrientation] as? Int) ?? 1
+            let outOrient = (vProps[kCGImagePropertyOrientation] as? Int) ?? 1
+            if expectBakedOrientation {
+                if outOrient != 1 { return "Orientation not normalized (\(outOrient))" }
+            } else if origOrient != outOrient {
+                return "Orientation mismatch (\(origOrient)→\(outOrient))"
+            }
+
+            // EXIF DateTimeOriginal check (only if present in original)
+            if let origExif = origProps[kCGImagePropertyExifDictionary] as? [CFString: Any],
+               let origDate = origExif[kCGImagePropertyExifDateTimeOriginal] as? String, !origDate.isEmpty {
+                let outExif = vProps[kCGImagePropertyExifDictionary] as? [CFString: Any]
+                let outDate = outExif?[kCGImagePropertyExifDateTimeOriginal] as? String
+                if outDate != origDate {
+                    return "EXIF date lost"
+                }
+            }
+
+            // GPS latitude/longitude tolerance check (only if present in original)
+            if let origGPS = origProps[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+               let origLat = origGPS[kCGImagePropertyGPSLatitude] as? Double,
+               let origLon = origGPS[kCGImagePropertyGPSLongitude] as? Double {
+                guard let outGPS = vProps[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+                      let outLat = outGPS[kCGImagePropertyGPSLatitude] as? Double,
+                      let outLon = outGPS[kCGImagePropertyGPSLongitude] as? Double,
+                      abs(origLat - outLat) <= 1e-5,
+                      abs(origLon - outLon) <= 1e-5 else {
+                    return "GPS metadata lost or drifted"
+                }
+            }
+
+            return nil
         }
     }
 
@@ -795,13 +1119,47 @@ enum PhotoEngine {
 
 // MARK: - ViewModel (Virtualized UI + Throttled 8Hz Refresh for 10,000+ Items)
 
+struct BatchSettingsSnapshot: Sendable {
+    let photoFormat: PhotoOutputFormat
+    let videoMode: VideoEncodeMode
+    let lowSpaceMode: Bool
+    let customOutputDir: URL?
+    let skipSloMoAndCinematic: Bool
+}
+
 @MainActor
 class ShrinkViewModel: ObservableObject {
     // Non-@Published backing store so mutating 20,000 items at 80 files/sec NEVER triggers SwiftUI O(N) diffs!
     private var allJobs: [MediaJob] = []
     private var existingInputPaths = Set<String>()
+    private var existingDedupKeys = Set<String>()
     private var nextJobID: Int = 1
+    private var currentBatchID: Int = 1
+    private var scanGeneration: UInt64 = 0
+    private var activeScanCount: Int = 0
     private let pathAllocator = OutputPathAllocator()
+    let moveHistory = MoveHistoryStore()
+
+    // Incremental UI index caches (eliminates O(N) full scan inside flushUISnapshot every 125ms)
+    private var runningIndices: [Int] = []
+    private var queuedIndices: [Int] = []
+    private var finishedIndices: [Int] = []
+    private var shrunkIndices: [Int] = []
+    private var skippedIndices: [Int] = []
+    private var errorIndices: [Int] = []
+    private var queuedSet = Set<Int>()
+    private var runningSet = Set<Int>()
+    private var savedBytesTotal: Int64 = 0
+    private var unmovedShrunkTotal: Int = 0
+    private var activeBatchSettings: BatchSettingsSnapshot? = nil
+
+    var isBatchSettingsLocked: Bool {
+        isProcessing || isStopping || (isPaused && queuedCount > 0)
+    }
+
+    @Published var canUndoLastMove: Bool = false
+    @Published var showUndoSummaryAlert: Bool = false
+    @Published var undoSummaryMessage: String = ""
 
     // Lightweight @Published dashboard & windowed slice (updated at max ~8 Hz)
     @Published var visibleJobs: [MediaJob] = []
@@ -830,16 +1188,18 @@ class ShrinkViewModel: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var customOutputDir: URL? = nil
     @Published var lowSpaceMode: Bool = false // Session-only; ALWAYS resets to Normal Mode on every launch!
-    @Published var hasFullDiskAccess: Bool = false
-    @Published var showFDAGuideSheet: Bool = false
     @Published var showEmptyTrashReminder: Bool = false
     @Published var emptyTrashReminderCount: Int = 0
-    private var trashedPendingCount: Int = 0
+    @Published var showLowDiskAlert: Bool = false
+    @Published var lowDiskAlertTitle: String = ""
+    @Published var lowDiskAlertMessage: String = ""
+    private var trashedCountInSession: Int = 0 // Cumulative count for the session (NEVER resets after #3 reminder!)
+    private var lowDiskAlertShownInCurrentPause: Bool = false
     @Published var skipSloMoAndCinematic: Bool = true
-    @Published var shrinkRAWPhotos: Bool = true
     @Published var isTargeted: Bool = false
 
     @Published var hbPath: String? = nil
+    @Published var unverifiedHBPathFound: String? = nil
     @Published var supportsVTH265: Bool = true
     @Published var supportsVTH265_10Bit: Bool = true
     @Published var isInstallingEngine: Bool = false
@@ -851,7 +1211,7 @@ class ShrinkViewModel: ObservableObject {
     private var uiRefreshTask: Task<Void, Never>? = nil
     private var uiDirty = false
 
-    private static let handBrakeTeamID = "5X9DE89KYV"
+    private nonisolated static let handBrakeTeamID = "5X9DE89KYV"
 
     private let appSupportBinDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -864,50 +1224,32 @@ class ShrinkViewModel: ObservableObject {
 
     init() {
         raiseFileDescriptorLimit()
-        ActiveProcessTracker.shared.cleanupLeftoversAndRubbish()
-        refreshFullDiskAccessStatus()
         refreshEngineStatus()
     }
 
-    /// Checks whether macOS Full Disk Access (FDA) is granted using a silent, non-prompting read probe.
-    nonisolated static func checkFullDiskAccess() -> Bool {
-        let userTCC = NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db"
-        let sysTCC = "/Library/Application Support/com.apple.TCC/TCC.db"
-        for path in [sysTCC, userTCC] {
-            let fd = Darwin.open(path, O_RDONLY)
-            if fd >= 0 {
-                Darwin.close(fd)
-                return true
-            }
-            if errno == EACCES || errno == EPERM {
-                return false
-            }
-        }
-        return false
-    }
-
-    func refreshFullDiskAccessStatus() {
-        hasFullDiskAccess = Self.checkFullDiskAccess()
-    }
-
-    func openFullDiskAccessSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    func revealCurrentAppInFinder() {
-        let appURL = Bundle.main.bundleURL
-        NSWorkspace.shared.activateFileViewerSelecting([appURL])
-    }
-
-    private func recordLowSpaceDeletionResult(_ result: LowSpaceRemovalResult) {
-        guard result == .trashedOnly else { return }
-        trashedPendingCount += 1
-        if trashedPendingCount == 3 || trashedPendingCount == 10 {
-            emptyTrashReminderCount = trashedPendingCount
+    /// Tracks cumulative session count of originals moved to Trash; fires reminder at #3 and #10 ONLY (never resets at #3).
+    func recordLowSpaceDeletionResult(_ result: LowSpaceRemovalResult) {
+        guard result == .trashed else { return }
+        trashedCountInSession += 1
+        if trashedCountInSession == 3 || trashedCountInSession == 10 {
+            emptyTrashReminderCount = trashedCountInSession
             showEmptyTrashReminder = true
         }
+    }
+
+    /// Immediately auto-pauses the batch once per low-disk event and alerts the user appropriately.
+    func triggerLowDiskSpacePause(isLowSpaceActive: Bool) {
+        guard !lowDiskAlertShownInCurrentPause else { return }
+        lowDiskAlertShownInCurrentPause = true
+        if isLowSpaceActive && trashedCountInSession > 0 {
+            lowDiskAlertTitle = "磁碟空間不足 — 請手動清空垃圾桶"
+            lowDiskAlertMessage = "可用磁碟空間低於安全門檻，已自動暫停批次。Low Space 模式已將 \(trashedCountInSession) 個原檔移至垃圾桶，請手動清空垃圾桶以釋放空間後，再點擊「繼續批次」。"
+        } else {
+            lowDiskAlertTitle = "磁碟空間不足 — 已暫停批次"
+            lowDiskAlertMessage = "可用磁碟空間低於安全門檻，已自動暫停批次以避免後續項目失敗。請釋放磁碟空間後，再點擊「繼續批次」。"
+        }
+        showLowDiskAlert = true
+        cancelBatch()
     }
 
     var handBrakeAvailable: Bool { hbPath != nil }
@@ -947,88 +1289,211 @@ class ShrinkViewModel: ObservableObject {
         flushUISnapshot()
     }
 
+    private func appendNewJob(_ job: MediaJob) {
+        let idx = allJobs.count
+        allJobs.append(job)
+        switch job.state {
+        case .queued:
+            queuedIndices.append(idx)
+            queuedSet.insert(idx)
+        case .running:
+            runningIndices.append(idx)
+            runningSet.insert(idx)
+        case .done:
+            finishedIndices.append(idx)
+            shrunkIndices.append(idx)
+            if !job.isMovedToReviewed && job.outputURL != nil { unmovedShrunkTotal += 1 }
+            if job.newBytes > 0 && job.origBytes > job.newBytes { savedBytesTotal += (job.origBytes - job.newBytes) }
+        case .skipped:
+            finishedIndices.append(idx)
+            skippedIndices.append(idx)
+        case .error:
+            finishedIndices.append(idx)
+            errorIndices.append(idx)
+        }
+    }
+
+    /// Rebuilds incremental index caches once (used only after compacting `allJobs`, never per 125ms tick).
+    private func rebuildIncrementalCaches() {
+        runningIndices.removeAll(keepingCapacity: true)
+        queuedIndices.removeAll(keepingCapacity: true)
+        finishedIndices.removeAll(keepingCapacity: true)
+        shrunkIndices.removeAll(keepingCapacity: true)
+        skippedIndices.removeAll(keepingCapacity: true)
+        errorIndices.removeAll(keepingCapacity: true)
+        queuedSet.removeAll(keepingCapacity: true)
+        runningSet.removeAll(keepingCapacity: true)
+        savedBytesTotal = 0
+        unmovedShrunkTotal = 0
+
+        for idx in allJobs.indices {
+            let j = allJobs[idx]
+            switch j.state {
+            case .queued:
+                queuedIndices.append(idx)
+                queuedSet.insert(idx)
+            case .running:
+                runningIndices.append(idx)
+                runningSet.insert(idx)
+            case .done:
+                finishedIndices.append(idx)
+                shrunkIndices.append(idx)
+                if !j.isMovedToReviewed && j.outputURL != nil { unmovedShrunkTotal += 1 }
+                if j.newBytes > 0 && j.origBytes > j.newBytes { savedBytesTotal += (j.origBytes - j.newBytes) }
+            case .skipped:
+                finishedIndices.append(idx)
+                skippedIndices.append(idx)
+            case .error:
+                finishedIndices.append(idx)
+                errorIndices.append(idx)
+            }
+        }
+    }
+
+    /// Incrementally updates job state and index caches in amortized O(1) without scanning all jobs.
+    private func setJobState(at idx: Int, to newState: JobState) {
+        guard idx < allJobs.count else { return }
+        let oldState = allJobs[idx].state
+        if oldState == newState { return }
+
+        // Remove from old active tracking if needed
+        if oldState == .queued {
+            queuedSet.remove(idx)
+        } else if oldState == .running {
+            runningSet.remove(idx)
+        } else if oldState == .done {
+            // Re-transition from done (rare, e.g. Low Space verify fail)
+            if !allJobs[idx].isMovedToReviewed && allJobs[idx].outputURL != nil { unmovedShrunkTotal = max(0, unmovedShrunkTotal - 1) }
+            if allJobs[idx].newBytes > 0 && allJobs[idx].origBytes > allJobs[idx].newBytes {
+                savedBytesTotal = max(0, savedBytesTotal - (allJobs[idx].origBytes - allJobs[idx].newBytes))
+            }
+            shrunkIndices.removeAll { $0 == idx }
+            finishedIndices.removeAll { $0 == idx }
+        }
+
+        allJobs[idx].state = newState
+        switch newState {
+        case .queued:
+            if queuedSet.insert(idx).inserted {
+                queuedIndices.append(idx)
+            }
+        case .running:
+            if runningSet.insert(idx).inserted {
+                runningIndices.append(idx)
+            }
+        case .done:
+            finishedIndices.append(idx)
+            shrunkIndices.append(idx)
+            if !allJobs[idx].isMovedToReviewed && allJobs[idx].outputURL != nil { unmovedShrunkTotal += 1 }
+            if allJobs[idx].newBytes > 0 && allJobs[idx].origBytes > allJobs[idx].newBytes {
+                savedBytesTotal += (allJobs[idx].origBytes - allJobs[idx].newBytes)
+            }
+        case .skipped:
+            finishedIndices.append(idx)
+            skippedIndices.append(idx)
+        case .error:
+            finishedIndices.append(idx)
+            errorIndices.append(idx)
+        }
+    }
+
+    /// O(displayLimit) incremental UI snapshot — never scans all 10,000+ jobs every 125ms.
     func flushUISnapshot() {
         uiDirty = false
         totalJobsCount = allJobs.count
 
-        var doneN = 0, queuedN = 0, shrunkN = 0, unmovedShrunkN = 0, skipN = 0, errN = 0
-        var savedB: Int64 = 0
-
-        var runningItems: [MediaJob] = []
-        var finishedItems: [MediaJob] = []
-        var queuedItems: [MediaJob] = []
-
-        for j in allJobs {
-            switch j.state {
-            case .done:
-                doneN += 1
-                shrunkN += 1
-                if !j.isMovedToReviewed && j.outputURL != nil { unmovedShrunkN += 1 }
-                if j.newBytes > 0 && j.origBytes > j.newBytes {
-                    savedB += (j.origBytes - j.newBytes)
-                }
-                if filter == .activeAndRecent || filter == .shrunk { finishedItems.append(j) }
-            case .skipped:
-                doneN += 1
-                skipN += 1
-                if filter == .activeAndRecent || filter == .skipped { finishedItems.append(j) }
-            case .error:
-                doneN += 1
-                errN += 1
-                if filter == .activeAndRecent || filter == .errors { finishedItems.append(j) }
-            case .running:
-                queuedN += 1
-                if filter == .activeAndRecent { runningItems.append(j) }
-            case .queued:
-                queuedN += 1
-                if filter == .activeAndRecent { queuedItems.append(j) }
-            }
-        }
+        let shrunkN = shrunkIndices.count
+        let skipN = skippedIndices.count
+        let errN = errorIndices.count
+        let doneN = shrunkN + skipN + errN
+        let queuedN = queuedSet.count + runningSet.count
 
         completedCount = doneN
         queuedCount = queuedN
         shrunkCount = shrunkN
-        unmovedShrunkCount = unmovedShrunkN
+        unmovedShrunkCount = unmovedShrunkTotal
         skippedCount = skipN
         errorCount = errN
-        totalSavedBytes = savedB
+        totalSavedBytes = savedBytesTotal
 
-        // Build capped window for SwiftUI List (never > displayLimit items)
+        // Build capped window for SwiftUI List (reads at most displayLimit items!)
         var slice: [MediaJob] = []
         slice.reserveCapacity(min(displayLimit, 256))
-        var matchTotal = 0
 
         switch filter {
         case .activeAndRecent:
-            matchTotal = runningItems.count + finishedItems.count + queuedItems.count
-            for j in runningItems {
+            totalMatchingFilter = runningSet.count + finishedIndices.count + queuedSet.count
+            for idx in runningIndices where runningSet.contains(idx) {
                 if slice.count >= displayLimit { break }
-                slice.append(j)
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
             }
-            for j in finishedItems.reversed() {
+            for idx in finishedIndices.reversed() {
                 if slice.count >= displayLimit { break }
-                slice.append(j)
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
             }
-            for j in queuedItems {
+            for idx in queuedIndices where queuedSet.contains(idx) {
                 if slice.count >= displayLimit { break }
-                slice.append(j)
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
             }
-        case .shrunk, .skipped, .errors:
-            matchTotal = finishedItems.count
-            for j in finishedItems.reversed() {
+        case .shrunk:
+            totalMatchingFilter = shrunkIndices.count
+            for idx in shrunkIndices.reversed() {
                 if slice.count >= displayLimit { break }
-                slice.append(j)
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
+            }
+        case .skipped:
+            totalMatchingFilter = skippedIndices.count
+            for idx in skippedIndices.reversed() {
+                if slice.count >= displayLimit { break }
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
+            }
+        case .errors:
+            totalMatchingFilter = errorIndices.count
+            for idx in errorIndices.reversed() {
+                if slice.count >= displayLimit { break }
+                if idx < allJobs.count { slice.append(allJobs[idx]) }
             }
         }
 
-        totalMatchingFilter = matchTotal
         visibleJobs = slice
     }
 
     // MARK: - HandBrake Engine Discovery & Signature-Verified Auto-Download
 
-    func refreshEngineStatus() {
+    /// Synchronously verifies Developer ID signature & official HandBrake Team ID on a background thread.
+    /// Rejects ad-hoc builds (including Homebrew's HandBrakeCLI) and tampered binaries.
+    nonisolated static func isOfficialHandBrakeBinary(at binaryPath: String, teamID: String = "5X9DE89KYV") -> Bool {
         let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: binaryPath) else { return false }
+        var st = stat()
+        guard lstat(binaryPath, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return false }
+
+        func runCodesign(_ args: [String]) -> (Int32, String) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            p.arguments = args
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do {
+                try p.run()
+            } catch {
+                return (-1, "")
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            try? pipe.fileHandleForReading.close()
+            return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        let (vStatus, _) = runCodesign(["--verify", "--strict", binaryPath])
+        guard vStatus == 0 else { return false }
+        let (iStatus, info) = runCodesign(["-dv", "--verbose=2", binaryPath])
+        guard iStatus == 0 else { return false }
+        return info.contains("TeamIdentifier=\(teamID)") && info.contains("Authority=Developer ID Application:")
+    }
+
+    func refreshEngineStatus() {
         var candidates: [String] = []
         if let resURL = Bundle.main.resourceURL {
             candidates.append(resURL.appendingPathComponent("bin/HandBrakeCLI").path)
@@ -1041,9 +1506,26 @@ class ShrinkViewModel: ObservableObject {
             (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/HandBrakeCLI"),
         ])
 
-        hbPath = candidates.first { fm.isExecutableFile(atPath: $0) }
-        if let path = hbPath {
-            Task {
+        // Verify codesign asynchronously so init() / main thread is never blocked.
+        Task {
+            let scanResult = await Task.detached(priority: .utility) { () -> (verified: String?, unverified: String?) in
+                let fm = FileManager.default
+                var firstUnverified: String? = nil
+                for path in candidates where fm.isExecutableFile(atPath: path) {
+                    if Self.isOfficialHandBrakeBinary(at: path, teamID: Self.handBrakeTeamID) {
+                        return (path, firstUnverified)
+                    }
+                    if firstUnverified == nil {
+                        firstUnverified = path
+                    }
+                }
+                return (nil, firstUnverified)
+            }.value
+
+            self.hbPath = scanResult.verified
+            self.unverifiedHBPathFound = scanResult.unverified
+
+            if let path = scanResult.verified {
                 let (vt8, vt10) = await probeEncoders(hbPath: path)
                 self.supportsVTH265 = vt8
                 self.supportsVTH265_10Bit = vt10
@@ -1096,6 +1578,7 @@ class ShrinkViewModel: ObservableObject {
             let mountPoint = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hb_mount_\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+            ActiveProcessTracker.shared.registerOwnedMount(mountPoint: mountPoint, dmgURL: tmpDMG)
 
             defer {
                 let detach = Process()
@@ -1105,6 +1588,7 @@ class ShrinkViewModel: ObservableObject {
                 detach.waitUntilExit()
                 try? FileManager.default.removeItem(at: tmpDMG)
                 try? FileManager.default.removeItem(at: mountPoint)
+                ActiveProcessTracker.shared.unregisterOwnedMount(mountPoint: mountPoint, dmgURL: tmpDMG)
             }
 
             try await runSimple("/usr/bin/hdiutil", ["attach", tmpDMG.path, "-readonly", "-noautoopen", "-nobrowse", "-quiet", "-mountpoint", mountPoint.path])
@@ -1226,13 +1710,8 @@ class ShrinkViewModel: ObservableObject {
         "jpg", "jpeg", "jpe", "png", "webp", "tiff", "tif", "bmp", "heic", "heif"
     ]
 
-    nonisolated static let rawPhotoExtensions: Set<String> = [
-        "arw", "dng", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw"
-    ]
-
     nonisolated static func classifyExtension(_ ext: String) -> MediaKind? {
-        if rasterPhotoExtensions.contains(ext) { return .photo(isRAW: false) }
-        if rawPhotoExtensions.contains(ext) { return .photo(isRAW: true) }
+        if rasterPhotoExtensions.contains(ext) { return .photo }
         if videoExtensions.contains(ext) { return .video }
         return nil
     }
@@ -1270,15 +1749,18 @@ class ShrinkViewModel: ObservableObject {
         guard p.hasPrefix(prefix) else { return false }
         let rel = String(p.dropFirst(prefix.count))
         let firstComp = rel.split(separator: "/", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
-        return firstComp == "untouched" || firstComp == "error" || firstComp == "reviewed"
+        return firstComp == "untouched" || firstComp == "error" || firstComp == "reviewed" || firstComp == "livephoto"
     }
 
     func addURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        let sameFolderMode = (customOutputDir == nil)
-        let selectedPhotoFormat = photoFormat
+        let locked = activeBatchSettings
+        let sameFolderMode = ((locked?.customOutputDir ?? customOutputDir) == nil)
+        let selectedPhotoFormat = locked?.photoFormat ?? photoFormat
         let isConvertHEICMode = (selectedPhotoFormat == .heicToJpeg)
+        let myScanGen = scanGeneration
 
+        activeScanCount += 1
         isScanningFolders = true
         scanProgressText = "Scanning dropped items…"
 
@@ -1287,14 +1769,19 @@ class ShrinkViewModel: ObservableObject {
                 let fm = FileManager.default
                 var rawFiles: [(url: URL, rootFolder: URL?, kind: MediaKind, size: Int64)] = []
                 rawFiles.reserveCapacity(4096)
-                var seenPaths = Set<String>()
+                var seenDedupKeys = Set<String>()
 
                 // Per-directory caches built in O(N) total (NEVER O(N^2)!)
-                var dirGeneratedStems: [String: Set<String>] = [:]
+                var dirGeneratedURLs: [String: [String: [URL]]] = [:]
                 var dirSourceStemCounts: [String: [String: Int]] = [:]
                 var dirHeicStillStems: [String: Set<String>] = [:]
 
                 func recordDirEntry(_ cleanURL: URL, rootFolder: URL?) {
+                    // Skip symlinks completely (using lstat / isSymbolicLinkKey, never resolvingSymlinksInPath comparison)
+                    if isSymlinkOrUnderSymlink(cleanURL, root: rootFolder) {
+                        return
+                    }
+
                     let parent = cleanURL.deletingLastPathComponent().path
                     let ext = cleanURL.pathExtension.lowercased()
                     let stem = cleanURL.deletingPathExtension().lastPathComponent
@@ -1303,7 +1790,7 @@ class ShrinkViewModel: ObservableObject {
                     // In HEIC -> JPG convert mode, allow converting `*_shrunk.heic` files back to `.jpg`!
                     if !isConvertHEICMode && Self.isGeneratedOutputStem(stem) {
                         if let origStem = Self.baseStemFromGenerated(lowerStem) {
-                            dirGeneratedStems[parent, default: []].insert(origStem)
+                            dirGeneratedURLs[parent, default: [:]][origStem, default: []].append(cleanURL)
                         }
                         return
                     }
@@ -1312,7 +1799,8 @@ class ShrinkViewModel: ObservableObject {
                     }
 
                     guard let kind = Self.classifyExtension(ext) else { return }
-                    guard seenPaths.insert(cleanURL.path).inserted else { return }
+                    let dedup = mediaDedupKey(for: cleanURL)
+                    guard seenDedupKeys.insert(dedup).inserted else { return }
 
                     dirSourceStemCounts[parent, default: [:]][lowerStem, default: 0] += 1
                     if ext == "heic" || ext == "heif" {
@@ -1327,12 +1815,14 @@ class ShrinkViewModel: ObservableObject {
                 var counter = 0
                 for raw in urls {
                     let cleanRoot = raw.standardizedFileURL
+                    // Skip dropped symlink root itself
+                    if isSymlinkOrUnderSymlink(cleanRoot, root: nil) { continue }
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: cleanRoot.path, isDirectory: &isDir) else { continue }
                     if isDir.boolValue {
                         if let enumerator = fm.enumerator(
                             at: cleanRoot,
-                            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey],
+                            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
                             options: [.skipsHiddenFiles, .skipsPackageDescendants]
                         ) {
                             while let nextObj = enumerator.nextObject() {
@@ -1346,7 +1836,13 @@ class ShrinkViewModel: ObservableObject {
                                 autoreleasepool {
                                     if let fileURL = nextObj as? URL {
                                         let cleanChild = fileURL.standardizedFileURL
-                                        // Skip our own `untouched` / `error` output buckets
+                                        let isSym = isSymlinkOrUnderSymlink(cleanChild, root: cleanRoot)
+                                        if isSym {
+                                            let isSubDir = (try? cleanChild.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                                            if isSubDir { enumerator.skipDescendants() }
+                                            return
+                                        }
+                                        // Skip our own `untouched` / `error` / `reviewed` / `livephoto` output buckets
                                         if Self.isInsideReservedBucket(cleanChild, root: cleanRoot) {
                                             let isSubDir = (try? cleanChild.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                                             if isSubDir {
@@ -1365,16 +1861,17 @@ class ShrinkViewModel: ObservableObject {
                     } else {
                         let parentURL = cleanRoot.deletingLastPathComponent()
                         let parentPath = parentURL.path
-                        if dirGeneratedStems[parentPath] == nil {
-                            dirGeneratedStems[parentPath] = []
-                            if let siblings = try? fm.contentsOfDirectory(at: parentURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                        if dirGeneratedURLs[parentPath] == nil {
+                            dirGeneratedURLs[parentPath] = [:]
+                            if let siblings = try? fm.contentsOfDirectory(at: parentURL, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
                                 for sib in siblings {
+                                    if isSymlinkOrUnderSymlink(sib, root: nil) { continue }
                                     let sStem = sib.deletingPathExtension().lastPathComponent
                                     let sLower = sStem.lowercased()
                                     let sExt = sib.pathExtension.lowercased()
                                     if Self.isGeneratedOutputStem(sStem) {
                                         if let origStem = Self.baseStemFromGenerated(sLower) {
-                                            dirGeneratedStems[parentPath, default: []].insert(origStem)
+                                            dirGeneratedURLs[parentPath, default: [:]][origStem, default: []].append(sib)
                                         }
                                     } else if Self.classifyExtension(sExt) != nil {
                                         dirSourceStemCounts[parentPath, default: [:]][sLower, default: 0] += 1
@@ -1400,10 +1897,13 @@ class ShrinkViewModel: ObservableObject {
                     let extLower = item.url.pathExtension.lowercased()
                     let sameStemCount = dirSourceStemCounts[parent]?[stemLower] ?? 1
 
-                    let hasShrunk = !isConvertHEICMode
-                        && sameFolderMode
-                        && sameStemCount == 1
-                        && (dirGeneratedStems[parent]?.contains(stemLower) ?? false)
+                    let hasFreshShrunk: Bool = {
+                        guard !isConvertHEICMode, sameFolderMode, sameStemCount == 1,
+                              let genURLs = dirGeneratedURLs[parent]?[stemLower], !genURLs.isEmpty else {
+                            return false
+                        }
+                        return genURLs.contains { SourceInfoXattr.isOutputFresh(outputURL: $0, forSource: item.url, origBytes: item.size) }
+                    }()
 
                     // Live Photo motion companion = `.mov` with a sibling `.heic`/`.heif` still of the exact same stem
                     let isLiveMotion: Bool = {
@@ -1415,41 +1915,39 @@ class ShrinkViewModel: ObservableObject {
                     results.append(DiscoveredCandidate(
                         url: item.url,
                         rootFolderURL: item.rootFolder,
-                        kind: item.kind,
+                        kind: isLiveMotion ? .livePhotoMotion : item.kind,
                         size: item.size,
-                        alreadyHasShrunkSibling: hasShrunk,
+                        alreadyHasShrunkSibling: hasFreshShrunk,
                         isLivePhotoMotion: isLiveMotion
                     ))
                 }
                 return results
             }.value
 
-            isScanningFolders = false
-            scanProgressText = ""
+            activeScanCount = max(0, activeScanCount - 1)
+            isScanningFolders = (activeScanCount > 0)
+            if !isScanningFolders { scanProgressText = "" }
+
+            // Drop stale scan results if the list was cleared while scanning
+            guard myScanGen == scanGeneration else { return }
 
             var addedRunnable = false
-            let fm = FileManager.default
             for cand in candidates {
-                guard existingInputPaths.insert(cand.url.path).inserted else { continue }
+                let dKey = mediaDedupKey(for: cand.url)
+                guard existingDedupKeys.insert(dKey).inserted else {
+                    continue
+                }
+                existingInputPaths.insert(cand.url.path)
                 let jid = nextJobID
                 nextJobID += 1
 
                 if cand.isLivePhotoMotion {
-                    var job = MediaJob(id: jid, inputURL: cand.url, rootFolderURL: cand.rootFolderURL, kind: cand.kind, origBytes: cand.size)
-                    // Move Live Photo motion `.mov` to macOS Trash (removes it from folder while keeping safe undo in Trash)
-                    do {
-                        try fm.trashItem(at: cand.url, resultingItemURL: nil)
-                        job.state = .skipped
-                        job.progress = 1.0
-                        job.detectedSummary = "Live Photo motion clip (.mov)"
-                        job.status = "Deleted Live Photo motion"
-                    } catch {
-                        job.state = .error
-                        job.progress = 0
-                        job.detectedSummary = "Live Photo motion clip (.mov)"
-                        job.status = "Failed deleting motion"
-                    }
-                    allJobs.append(job)
+                    // Queue Live Photo `.mov` for execution-time move to `livephoto/` (NEVER move/trash during scan!)
+                    var job = MediaJob(id: jid, inputURL: cand.url, rootFolderURL: cand.rootFolderURL, kind: .livePhotoMotion, origBytes: cand.size)
+                    job.detectedSummary = "Live Photo 動態片段 (.mov)"
+                    job.status = "Queued → livephoto/"
+                    appendNewJob(job)
+                    addedRunnable = true
                     continue
                 }
 
@@ -1457,13 +1955,13 @@ class ShrinkViewModel: ObservableObject {
                     var job = MediaJob(id: jid, inputURL: cand.url, rootFolderURL: cand.rootFolderURL, kind: cand.kind, origBytes: cand.size)
                     job.state = .skipped
                     job.progress = 1.0
-                    job.detectedSummary = "Existing _shrunk output found"
+                    job.detectedSummary = "Existing fresh _shrunk output found"
                     job.status = "Skipped (already shrunk)"
-                    allJobs.append(job)
+                    appendNewJob(job)
                     continue
                 }
 
-                allJobs.append(MediaJob(id: jid, inputURL: cand.url, rootFolderURL: cand.rootFolderURL, kind: cand.kind, origBytes: cand.size))
+                appendNewJob(MediaJob(id: jid, inputURL: cand.url, rootFolderURL: cand.rootFolderURL, kind: cand.kind, origBytes: cand.size))
                 addedRunnable = true
             }
 
@@ -1481,7 +1979,7 @@ class ShrinkViewModel: ObservableObject {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.allowedContentTypes = [.image, .rawImage, .movie, .video, .mpeg4Movie, .quickTimeMovie, .folder]
+        panel.allowedContentTypes = [.image, .movie, .video, .mpeg4Movie, .quickTimeMovie, .folder]
         if panel.runModal() == .OK {
             addURLs(panel.urls)
         }
@@ -1523,25 +2021,89 @@ class ShrinkViewModel: ObservableObject {
         }
         isPaused = false
         cancelBatchRequested = false
+        lowDiskAlertShownInCurrentPause = false
         startQueue()
     }
 
+    func undoLastMoves() {
+        guard !isProcessing && !isStopping else { return }
+        guard let result = moveHistory.undoLatestBatch() else { return }
+        for url in result.restoredOrigURLs {
+            existingInputPaths.remove(url.path)
+            existingDedupKeys.remove(mediaDedupKey(for: url))
+        }
+        canUndoLastMove = moveHistory.hasUndoableBatch
+        undoSummaryMessage = "已復原 \(result.restoredCount) 個檔案（衝突未覆寫：\(result.skippedConflicts)，失敗：\(result.failedCount)）。"
+        showUndoSummaryAlert = true
+        flushUISnapshot()
+    }
+
+    private func moveAndRecordIfNotCancelled(
+        fileURL: URL,
+        bucket: String,
+        rootFolderURL: URL?,
+        customOutputDir: URL?
+    ) -> URL? {
+        guard !cancelBatchRequested && !ActiveProcessTracker.shared.isCancelled else { return nil }
+        let dest = FolderRouter.moveIntoBucket(
+            fileURL: fileURL,
+            bucket: bucket,
+            rootFolderURL: rootFolderURL,
+            customOutputDir: customOutputDir
+        )
+        if let dest {
+            recordBucketMove(origURL: fileURL, destURL: dest, bucket: bucket)
+        }
+        return dest
+    }
+
+    private func recordBucketMove(origURL: URL, destURL: URL, bucket: String) {
+        moveHistory.record(batchID: currentBatchID, origURL: origURL, destURL: destURL, bucket: bucket)
+        Task { @MainActor in
+            self.canUndoLastMove = self.moveHistory.hasUndoableBatch
+        }
+    }
+
+    /// Clears ONLY completed items (done / skipped / error) — NEVER deletes paused queued items.
     func clearFinished() {
         guard !isProcessing && !isStopping else { return }
-        allJobs.removeAll()
-        existingInputPaths.removeAll()
+        scanGeneration &+= 1
+        allJobs.removeAll { $0.state == .done || $0.state == .skipped || $0.state == .error }
+        existingInputPaths = Set(allJobs.map { $0.inputURL.path })
+        existingDedupKeys = Set(allJobs.map { mediaDedupKey(for: $0.inputURL) })
+        if allJobs.isEmpty {
+            isPaused = false
+            cancelBatchRequested = false
+            activeBatchSettings = nil
+            pathAllocator.reset()
+        }
+        rebuildIncrementalCaches()
+        displayLimit = 200
+        flushUISnapshot()
+    }
+
+    /// Discards remaining queued items while paused and unlocks batch settings.
+    func discardPausedQueue() {
+        guard !isProcessing && !isStopping && isPaused else { return }
+        scanGeneration &+= 1
+        allJobs.removeAll { $0.state == .queued || $0.state == .running }
+        existingInputPaths = Set(allJobs.map { $0.inputURL.path })
+        existingDedupKeys = Set(allJobs.map { mediaDedupKey(for: $0.inputURL) })
         isPaused = false
         cancelBatchRequested = false
+        activeBatchSettings = nil
         pathAllocator.reset()
+        rebuildIncrementalCaches()
         displayLimit = 200
         flushUISnapshot()
     }
 
     func moveAllShrunkToReviewed() {
         guard !isProcessing else { return }
-        let customDir = customOutputDir
-        for i in allJobs.indices {
-            guard allJobs[i].state == .done,
+        let customDir = activeBatchSettings?.customOutputDir ?? customOutputDir
+        for i in shrunkIndices {
+            guard i < allJobs.count,
+                  allJobs[i].state == .done,
                   !allJobs[i].isMovedToReviewed,
                   let outURL = allJobs[i].outputURL else { continue }
             if let moved = FolderRouter.moveIntoBucket(
@@ -1555,6 +2117,7 @@ class ShrinkViewModel: ObservableObject {
                 allJobs[i].movedToURL = moved
                 allJobs[i].isMovedToReviewed = true
                 allJobs[i].status = "Moved → REVIEWED"
+                unmovedShrunkTotal = max(0, unmovedShrunkTotal - 1)
             }
         }
         flushUISnapshot()
@@ -1579,6 +2142,16 @@ class ShrinkViewModel: ObservableObject {
 
     private func startQueue() {
         guard !isProcessing else { return }
+        if activeBatchSettings == nil {
+            activeBatchSettings = BatchSettingsSnapshot(
+                photoFormat: photoFormat,
+                videoMode: videoMode,
+                lowSpaceMode: lowSpaceMode,
+                customOutputDir: customOutputDir,
+                skipSloMoAndCinematic: skipSloMoAndCinematic
+            )
+        }
+        let batchSettings = activeBatchSettings!
         isProcessing = true
         cancelBatchRequested = false
         ActiveProcessTracker.shared.resetCancel()
@@ -1591,36 +2164,74 @@ class ShrinkViewModel: ObservableObject {
                 endPreventingSleep()
                 isStopping = false
                 isProcessing = false
-                if !allJobs.contains(where: { $0.state == .queued }) {
+                if queuedSet.isEmpty && runningSet.isEmpty {
                     isPaused = false
+                    activeBatchSettings = nil
+                    currentBatchID += 1
                 }
+                canUndoLastMove = moveHistory.hasUndoableBatch
                 flushUISnapshot()
             }
 
             // Loop until no queued items remain (supports dropping additional folders mid-run!)
             while !cancelBatchRequested {
+                // Phase 0: Move queued Live Photo `.mov` companions safely to `livephoto/` (respects pause & Undo!)
+                var livePhotoIndices: [Int] = []
+                for i in queuedIndices where queuedSet.contains(i) && allJobs[i].isLivePhotoMotion {
+                    livePhotoIndices.append(i)
+                }
+                if !livePhotoIndices.isEmpty {
+                    for lpIdx in livePhotoIndices {
+                        if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled { break }
+                        let srcURL = allJobs[lpIdx].inputURL
+                        let rootURL = allJobs[lpIdx].rootFolderURL
+                        let customDir = batchSettings.customOutputDir
+                        // Double-check pause/cancel right before moving
+                        if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled { break }
+                        if let moved = FolderRouter.moveIntoBucket(
+                            fileURL: srcURL,
+                            bucket: "livephoto",
+                            rootFolderURL: rootURL,
+                            customOutputDir: customDir
+                        ) {
+                            recordBucketMove(origURL: srcURL, destURL: moved, bucket: "livephoto")
+                            allJobs[lpIdx].movedToURL = moved
+                            setJobState(at: lpIdx, to: .skipped)
+                            allJobs[lpIdx].progress = 1.0
+                            allJobs[lpIdx].status = "已移至 livephoto/"
+                        } else {
+                            setJobState(at: lpIdx, to: .error)
+                            allJobs[lpIdx].progress = 0
+                            allJobs[lpIdx].status = "無法移至 livephoto/"
+                        }
+                        markUIDirty()
+                    }
+                    if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled { break }
+                }
+
                 // Phase 1: Drain all queued PHOTOS with a bounded 4-worker pool (blazing fast, <400 MB flat RAM)
                 var queuedPhotoIndices: [Int] = []
-                for i in allJobs.indices where allJobs[i].state == .queued && allJobs[i].isPhoto {
+                for i in queuedIndices where queuedSet.contains(i) && allJobs[i].isPhoto {
                     queuedPhotoIndices.append(i)
                 }
 
                 if !queuedPhotoIndices.isEmpty {
-                    await runPhotoPool(indices: queuedPhotoIndices)
+                    await runPhotoPool(indices: queuedPhotoIndices, settings: batchSettings)
                     if cancelBatchRequested { break }
                     continue // Re-check in case more photos were dropped
                 }
 
                 // Phase 2: Process next queued VIDEO sequentially via HandBrakeCLI
-                guard let vidIdx = allJobs.firstIndex(where: { $0.state == .queued && !$0.isPhoto }) else {
+                guard let vidIdx = queuedIndices.first(where: { queuedSet.contains($0) && !allJobs[$0].isPhoto && !allJobs[$0].isLivePhotoMotion }) else {
                     break
                 }
 
                 if !handBrakeAvailable {
                     let ok = await installHandBrakeCLI()
                     if !ok {
-                        for i in allJobs.indices where allJobs[i].state == .queued && !allJobs[i].isPhoto {
-                            allJobs[i].state = .error
+                        let remainingVids = queuedIndices.filter { queuedSet.contains($0) && !allJobs[$0].isPhoto && !allJobs[$0].isLivePhotoMotion }
+                        for i in remainingVids {
+                            setJobState(at: i, to: .error)
                             allJobs[i].status = "HandBrakeCLI download failed"
                         }
                         markUIDirty()
@@ -1628,38 +2239,37 @@ class ShrinkViewModel: ObservableObject {
                     }
                 }
 
-                await processVideoJob(at: vidIdx)
+                await processVideoJob(at: vidIdx, settings: batchSettings)
             }
 
             flushUISnapshot()
         }
     }
 
-    private func runPhotoPool(indices: [Int]) async {
+    private func runPhotoPool(indices: [Int], settings: BatchSettingsSnapshot) async {
         let cursor = IndexCursor(indices: indices)
         let config = PhotoProcessConfig(
-            format: photoFormat,
-            shrinkRAW: shrinkRAWPhotos
+            format: settings.photoFormat
         )
-        let customDir = customOutputDir
-        let isLowSpace = lowSpaceMode
+        let customDir = settings.customOutputDir
+        let isLowSpace = settings.lowSpaceMode
         let allocator = pathAllocator
         let workerCount = min(4, indices.count)
 
         await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<workerCount {
+            for workerIdx in 0..<workerCount {
+                let slotName = "worker_\(workerIdx)"
                 group.addTask { [weak self] in
                     while !ActiveProcessTracker.shared.isCancelled, let idx = cursor.next() {
                         guard let self else { break }
-                        let jobSnap: (url: URL, root: URL?, bytes: Int64, isRAW: Bool)? = await MainActor.run {
-                            guard idx < self.allJobs.count, self.allJobs[idx].state == .queued else { return nil }
-                            let isRAW: Bool
-                            if case .photo(let r) = self.allJobs[idx].kind { isRAW = r } else { isRAW = false }
-                            self.allJobs[idx].state = .running
+                        let jobSnap: (url: URL, root: URL?, bytes: Int64)? = await MainActor.run {
+                            guard !self.cancelBatchRequested, !ActiveProcessTracker.shared.isCancelled,
+                                  idx < self.allJobs.count, self.allJobs[idx].state == .queued else { return nil }
+                            self.setJobState(at: idx, to: .running)
                             self.allJobs[idx].status = "Shrinking…"
                             self.allJobs[idx].progress = 0.3
                             self.markUIDirty()
-                            return (self.allJobs[idx].inputURL, self.allJobs[idx].rootFolderURL, self.allJobs[idx].origBytes, isRAW)
+                            return (self.allJobs[idx].inputURL, self.allJobs[idx].rootFolderURL, self.allJobs[idx].origBytes)
                         }
                         guard let snap = jobSnap else { continue }
 
@@ -1667,26 +2277,43 @@ class ShrinkViewModel: ObservableObject {
                         let outcome = PhotoEngine.process(
                             inputURL: snap.url,
                             origBytes: snap.bytes,
-                            isRAW: snap.isRAW,
                             config: config,
                             allocator: allocator,
-                            customOutputDir: customDir
+                            customOutputDir: customDir,
+                            slot: slotName
                         )
 
-                        let wasAbortedByCancel = (outcome.status == "Cancelled")
-                            || (ActiveProcessTracker.shared.isCancelled && outcome.state != .done)
+                        if outcome.status == "Failed (low disk space)" {
+                            await MainActor.run {
+                                if idx < self.allJobs.count {
+                                    self.allJobs[idx].outputURL = nil
+                                    self.setJobState(at: idx, to: .queued)
+                                    self.allJobs[idx].status = "已暫停（等待空間）"
+                                    self.allJobs[idx].progress = 0
+                                    self.markUIDirty()
+                                }
+                                self.triggerLowDiskSpacePause(isLowSpaceActive: isLowSpace)
+                            }
+                            break
+                        }
 
-                        // Low Space Mode: delete original ONLY after shrunk output is verified on disk
+                        // Re-check pause/cancel state right before ANY original file mutation (trash or move)
+                        let wasAbortedByCancel = (outcome.status == "Cancelled")
+                            || ActiveProcessTracker.shared.isCancelled
+
+                        // Low Space Mode: move original to Trash ONLY after verified output AND not paused/cancelled
                         var lowSpaceResult: LowSpaceRemovalResult? = nil
-                        if !wasAbortedByCancel, isLowSpace, outcome.state == .done,
+                        if !wasAbortedByCancel, !ActiveProcessTracker.shared.isCancelled,
+                           isLowSpace, outcome.state == .done,
                            let outURL = outcome.outputURL,
                            FileManager.default.fileExists(atPath: outURL.path) {
                             lowSpaceResult = removeOriginalForLowSpace(snap.url)
                         }
 
-                        // Move skipped files -> `untouched/`, corrupt/failed media -> `error/` (NEVER move if aborted mid-pause!)
+                        // Move skipped files -> `untouched/`, corrupt/failed media -> `error/` (NEVER move if paused/cancelled!)
+                        var movedBucketName: String? = nil
                         let finalMovedDest: URL?
-                        if wasAbortedByCancel {
+                        if wasAbortedByCancel || ActiveProcessTracker.shared.isCancelled {
                             finalMovedDest = nil
                         } else if outcome.state == .skipped {
                             finalMovedDest = FolderRouter.moveIntoBucket(
@@ -1695,6 +2322,7 @@ class ShrinkViewModel: ObservableObject {
                                 rootFolderURL: snap.root,
                                 customOutputDir: customDir
                             )
+                            if finalMovedDest != nil { movedBucketName = "untouched" }
                         } else if outcome.state == .error && outcome.shouldMoveToErrorBucket {
                             finalMovedDest = FolderRouter.moveIntoBucket(
                                 fileURL: snap.url,
@@ -1702,30 +2330,33 @@ class ShrinkViewModel: ObservableObject {
                                 rootFolderURL: snap.root,
                                 customOutputDir: customDir
                             )
+                            if finalMovedDest != nil { movedBucketName = "error" }
                         } else {
                             finalMovedDest = nil
+                        }
+                        if let dest = finalMovedDest, let bkt = movedBucketName {
+                            await MainActor.run {
+                                self.recordBucketMove(origURL: snap.url, destURL: dest, bucket: bkt)
+                            }
                         }
 
                         let removalResult = lowSpaceResult
                         await MainActor.run {
                             guard idx < self.allJobs.count else { return }
-                            if wasAbortedByCancel {
+                            if (wasAbortedByCancel || self.cancelBatchRequested) && outcome.state != .done && finalMovedDest == nil {
                                 if let out = outcome.outputURL {
                                     allocator.release(out)
                                 }
                                 self.allJobs[idx].outputURL = nil
-                                self.allJobs[idx].state = .queued
+                                self.setJobState(at: idx, to: .queued)
                                 self.allJobs[idx].status = "已暫停（等待繼續）"
                                 self.allJobs[idx].progress = 0
                             } else {
-                                self.allJobs[idx].state = outcome.state
                                 if let res = removalResult {
                                     switch res {
-                                    case .deletedPermanently:
-                                        self.allJobs[idx].status = "Done (orig deleted)"
-                                    case .trashedOnly:
+                                    case .trashed:
                                         self.allJobs[idx].status = "Done (orig trashed)"
-                                    case .failedToRemove:
+                                    case .failedToTrash:
                                         self.allJobs[idx].status = "Done (orig kept)"
                                     }
                                     self.recordLowSpaceDeletionResult(res)
@@ -1738,6 +2369,7 @@ class ShrinkViewModel: ObservableObject {
                                 self.allJobs[idx].movedToURL = finalMovedDest
                                 self.allJobs[idx].newBytes = outcome.newBytes
                                 self.allJobs[idx].progress = outcome.state == .error ? 0 : 1.0
+                                self.setJobState(at: idx, to: outcome.state)
                             }
                             self.markUIDirty()
                         }
@@ -1758,6 +2390,9 @@ class ShrinkViewModel: ObservableObject {
         let codec: String
         let is10BitOrHigher: Bool
         let isHDR: Bool
+        let isDolbyVision: Bool
+        let isHDR10PlusBestEffort: Bool
+        let hasAttachments: Bool
         let hdrLabel: String
         let isInterlaced: Bool
         let isCinematic: Bool
@@ -1782,6 +2417,16 @@ class ShrinkViewModel: ObservableObject {
 
     private func scanVideo(_ url: URL, origBytes: Int64, hb: String) async -> VideoScanResult {
         await Task.detached(priority: .userInitiated) {
+            // Re-verify Developer ID signature immediately before launching HandBrakeCLI (TOCTOU protection)
+            guard Self.isOfficialHandBrakeBinary(at: hb, teamID: Self.handBrakeTeamID) else {
+                return VideoScanResult(
+                    width: 0, height: 0, durSec: 0, fps: 0, mbps: 0,
+                    codec: "Video", is10BitOrHigher: false, isHDR: false,
+                    isDolbyVision: false, isHDR10PlusBestEffort: false, hasAttachments: false,
+                    hdrLabel: "8-bit SDR", isInterlaced: false, isCinematic: false,
+                    audioTrackCount: 0, audioSummary: "Unverified", textSubtitleTracks: []
+                )
+            }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: hb)
             p.arguments = ["-i", url.path, "--scan", "-t", "1", "--previews", "1:0"]
@@ -1822,18 +2467,23 @@ class ShrinkViewModel: ObservableObject {
                 kbps = (Double(origBytes) * 8.0 / 1000.0) / durSec
             }
 
-            let isHDR = text.contains("arib-std-b67") || text.contains("smpte2084") || text.contains("bt2020") || text.contains("Dolby Vision") || text.contains("DOVI")
+            let lower = text.lowercased()
+            let isDolbyVision = text.contains("Dolby Vision") || text.contains("DOVI") || lower.contains("dovi")
+            // Best-effort HDR10+ detection only (HandBrake --scan does not expose all ST 2094-40 metadata reliably)
+            let isHDR10PlusBestEffort = lower.contains("hdr10+") || lower.contains("hdr10plus") || lower.contains("2094-40")
+            let hasAttachments = lower.contains("attachment:") || lower.contains("attachments:") || lower.contains("application/x-truetype-font") || lower.contains("font/ttf") || lower.contains("font/otf")
+            let isHDR = text.contains("arib-std-b67") || text.contains("smpte2084") || text.contains("bt2020") || isDolbyVision || isHDR10PlusBestEffort
             let is10BitOrHigher = text.contains("10le") || text.contains("10be") || text.contains("12le") || text.contains("12be") || text.contains("p010") || text.contains("p210") || text.contains("p410") || isHDR
 
             let hdrLabel: String
-            if text.contains("Dolby Vision") || text.contains("DOVI") { hdrLabel = "10-bit DV/HDR" }
+            if isDolbyVision { hdrLabel = "10-bit DV/HDR" }
+            else if isHDR10PlusBestEffort { hdrLabel = "HDR10+ (best-effort)" }
             else if text.contains("arib-std-b67") { hdrLabel = "10-bit HLG HDR" }
             else if text.contains("smpte2084") { hdrLabel = "10-bit HDR10" }
             else if isHDR { hdrLabel = "HDR" }
             else if is10BitOrHigher { hdrLabel = "10-bit SDR" }
             else { hdrLabel = "8-bit SDR" }
 
-            let lower = text.lowercased()
             let isInterlaced = lower.contains("top first") || lower.contains("bottom first") || lower.contains("top coded first") || lower.contains("interlaced")
             let isCinematic = lower.contains("cinematic") || lower.contains("com.apple.quicktime.cinematic")
 
@@ -1890,7 +2540,9 @@ class ShrinkViewModel: ObservableObject {
 
             return VideoScanResult(
                 width: w, height: h, durSec: durSec, fps: fps, mbps: kbps / 1000.0,
-                codec: codec, is10BitOrHigher: is10BitOrHigher, isHDR: isHDR, hdrLabel: hdrLabel,
+                codec: codec, is10BitOrHigher: is10BitOrHigher, isHDR: isHDR,
+                isDolbyVision: isDolbyVision, isHDR10PlusBestEffort: isHDR10PlusBestEffort,
+                hasAttachments: hasAttachments, hdrLabel: hdrLabel,
                 isInterlaced: isInterlaced, isCinematic: isCinematic,
                 audioTrackCount: audioCount, audioSummary: audSummary,
                 textSubtitleTracks: textSubs
@@ -1922,9 +2574,9 @@ class ShrinkViewModel: ObservableObject {
         return "SD (\(width)×\(height))"
     }
 
-    private func processVideoJob(at idx: Int) async {
+    private func processVideoJob(at idx: Int, settings: BatchSettingsSnapshot) async {
         guard let hb = hbPath else {
-            allJobs[idx].state = .error
+            setJobState(at: idx, to: .error)
             allJobs[idx].status = "HandBrakeCLI not found"
             markUIDirty()
             return
@@ -1932,21 +2584,26 @@ class ShrinkViewModel: ObservableObject {
         let inputURL = allJobs[idx].inputURL
         let rootFolderURL = allJobs[idx].rootFolderURL
         let origBytes = allJobs[idx].origBytes
-        let selectedMode = videoMode
-        let outURL = pathAllocator.reserve(for: inputURL, customOutputDir: customOutputDir, outExt: "mp4")
+        let selectedMode = settings.videoMode
+        let outDirBase = settings.customOutputDir
+        let activeLowSpace = settings.lowSpaceMode
+        let activeSkipSloMo = settings.skipSloMoAndCinematic
+        let outURL = pathAllocator.reserve(for: inputURL, customOutputDir: outDirBase, outExt: "mp4")
         let outDir = outURL.deletingLastPathComponent()
         let tempURL = outDir.appendingPathComponent(".\(outURL.deletingPathExtension().lastPathComponent).shrunk_tmp_\(UUID().uuidString.prefix(6)).mp4")
 
-        allJobs[idx].state = .running
+        setJobState(at: idx, to: .running)
         allJobs[idx].outputURL = outURL
 
         let neededBytes = Int64(Double(origBytes) * 1.15) + 500_000_000
         guard hasEnoughDiskSpace(for: outDir, requiredBytes: neededBytes) else {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].state = .error
-            allJobs[idx].status = "Failed (low disk space)"
+            setJobState(at: idx, to: .queued)
+            allJobs[idx].status = "已暫停（等待空間）"
+            allJobs[idx].progress = 0
             markUIDirty()
+            triggerLowDiskSpacePause(isLowSpaceActive: activeLowSpace)
             return
         }
 
@@ -1958,7 +2615,7 @@ class ShrinkViewModel: ObservableObject {
         if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].state = .queued
+            setJobState(at: idx, to: .queued)
             allJobs[idx].status = "已暫停（等待繼續）"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -1967,8 +2624,8 @@ class ShrinkViewModel: ObservableObject {
         guard scan.width > 0 && scan.height > 0 else {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .error
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .error)
             allJobs[idx].status = "Unsupported or unreadable video"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -1982,13 +2639,29 @@ class ShrinkViewModel: ObservableObject {
         allJobs[idx].detectedSummary = [resLabel, fpsText, scan.codec, scan.hdrLabel, mbpsText, interlaceTag, scan.audioSummary]
             .filter { !$0.isEmpty }.joined(separator: " · ")
 
-        if skipSloMoAndCinematic && (scan.fps >= 100.0 || scan.isCinematic) {
+        if activeSkipSloMo && (scan.fps >= 100.0 || scan.isCinematic) {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .skipped
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .skipped)
             allJobs[idx].progress = 1.0
             allJobs[idx].status = scan.isCinematic ? "Skipped (Cinematic mode)" : String(format: "Skipped (Slo-Mo %.0ffps)", scan.fps)
+            markUIDirty()
+            return
+        }
+
+        // Default skip formats whose metadata/attachments cannot be reliably preserved (no mid-batch prompt)
+        if scan.isDolbyVision || scan.isHDR10PlusBestEffort || scan.hasAttachments {
+            let reason: String
+            if scan.isDolbyVision { reason = "Skipped (Dolby Vision)" }
+            else if scan.isHDR10PlusBestEffort { reason = "Skipped (HDR10+ best-effort)" }
+            else { reason = "Skipped (attachments/fonts)" }
+            pathAllocator.release(outURL)
+            allJobs[idx].outputURL = nil
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .skipped)
+            allJobs[idx].progress = 1.0
+            allJobs[idx].status = reason
             markUIDirty()
             return
         }
@@ -2001,8 +2674,8 @@ class ShrinkViewModel: ObservableObject {
         if isModernCodec && scan.mbps > 0 && bpp < 0.045 {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .skipped
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .skipped)
             allJobs[idx].progress = 1.0
             allJobs[idx].status = "Skipped (already tightly compressed)"
             markUIDirty()
@@ -2056,10 +2729,10 @@ class ShrinkViewModel: ObservableObject {
         allJobs[idx].progress = 0.08
         markUIDirty()
 
-        ActiveProcessTracker.shared.registerTempFile(tempURL)
+        ActiveProcessTracker.shared.registerTempFile(tempURL, slot: "video")
         defer {
-            ActiveProcessTracker.shared.unregisterTempFile(tempURL)
             try? FileManager.default.removeItem(at: tempURL)
+            ActiveProcessTracker.shared.unregisterTempFile(tempURL, slot: "video")
         }
 
         let args = [
@@ -2086,7 +2759,7 @@ class ShrinkViewModel: ObservableObject {
         if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].state = .queued
+            setJobState(at: idx, to: .queued)
             allJobs[idx].status = "已暫停（等待繼續）"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -2096,8 +2769,8 @@ class ShrinkViewModel: ObservableObject {
         guard exitCode == 0, FileManager.default.fileExists(atPath: tempURL.path) else {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .error
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .error)
             allJobs[idx].status = "Failed (exit \(exitCode))"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -2113,7 +2786,7 @@ class ShrinkViewModel: ObservableObject {
         if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].state = .queued
+            setJobState(at: idx, to: .queued)
             allJobs[idx].status = "已暫停（等待繼續）"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -2125,8 +2798,8 @@ class ShrinkViewModel: ObservableObject {
             try? FileManager.default.removeItem(at: tempURL)
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .error
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .error)
             allJobs[idx].status = resOK ? "Failed (truncated output)" : "Failed (resolution mismatch)"
             allJobs[idx].progress = 0
             markUIDirty()
@@ -2141,8 +2814,8 @@ class ShrinkViewModel: ObservableObject {
             try? FileManager.default.removeItem(at: tempURL)
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
-            allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
-            allJobs[idx].state = .skipped
+            allJobs[idx].movedToURL = moveAndRecordIfNotCancelled(fileURL: inputURL, bucket: "untouched", rootFolderURL: rootFolderURL, customOutputDir: outDirBase)
+            setJobState(at: idx, to: .skipped)
             allJobs[idx].status = String(format: "Skipped (only %.1f%% saved)", savedPct)
         } else {
             do {
@@ -2151,33 +2824,192 @@ class ShrinkViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: tempURL)
                 pathAllocator.release(outURL)
                 allJobs[idx].outputURL = nil
-                allJobs[idx].state = .error
+                setJobState(at: idx, to: .error)
                 allJobs[idx].status = "Failed moving final file"
                 markUIDirty()
                 return
             }
             preserveFileTimestamps(from: inputURL, to: outURL)
-            allJobs[idx].state = .done
-            if lowSpaceMode && FileManager.default.fileExists(atPath: outURL.path) {
-                let res = removeOriginalForLowSpace(inputURL)
-                switch res {
-                case .deletedPermanently:
-                    allJobs[idx].status = "Done (orig deleted)"
-                case .trashedOnly:
-                    allJobs[idx].status = "Done (orig trashed)"
-                case .failedToRemove:
-                    allJobs[idx].status = "Done (orig kept)"
+            SourceInfoXattr.write(origURL: inputURL, origBytes: origBytes, to: outURL)
+            if activeLowSpace {
+                // Full AVFoundation decode verification (video + ALL audio tracks) BEFORE trashing original
+                allJobs[idx].status = "Full decode verifying…"
+                allJobs[idx].progress = 0.99
+                markUIDirty()
+                let decodeErr = await Self.verifyVideoFullDecodeAVFoundation(
+                    url: outURL,
+                    expectAudioTrackCount: scan.audioTrackCount,
+                    expectedDuration: scan.durSec,
+                    isCancelled: { ActiveProcessTracker.shared.isCancelled }
+                )
+                if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
+                    setJobState(at: idx, to: .done)
+                    allJobs[idx].status = "Done (orig kept — paused)"
+                    markUIDirty()
+                    return
                 }
-                recordLowSpaceDeletionResult(res)
+                if let err = decodeErr {
+                    // Keep original untouched on verification failure!
+                    setJobState(at: idx, to: .error)
+                    allJobs[idx].status = "Verify failed (orig kept): \(err)"
+                    allJobs[idx].progress = 0
+                    markUIDirty()
+                    return
+                }
+                setJobState(at: idx, to: .done)
+                if FileManager.default.fileExists(atPath: outURL.path) {
+                    let res = removeOriginalForLowSpace(inputURL)
+                    switch res {
+                    case .trashed:
+                        allJobs[idx].status = "Done (orig trashed)"
+                    case .failedToTrash:
+                        allJobs[idx].status = "Done (orig kept)"
+                    }
+                    recordLowSpaceDeletionResult(res)
+                } else {
+                    allJobs[idx].status = "Done"
+                }
             } else {
+                setJobState(at: idx, to: .done)
                 allJobs[idx].status = "Done"
             }
         }
         markUIDirty()
     }
 
+    /// Full-speed AVFoundation decode verifier (NO display, NO playback, NO ffmpeg).
+    /// Must pass decoded outputSettings (`kCVPixelBufferPixelFormatTypeKey` / `kAudioFormatLinearPCM`), never `nil`.
+    /// Checks every audio track when `expectAudioTrackCount > 0`, runs inside `autoreleasepool`, and checks `isCancelled` every ~30 frames.
+    /// Returns `nil` if valid, or a short failure reason.
+    nonisolated static func verifyVideoFullDecodeAVFoundation(
+        url: URL,
+        expectAudioTrackCount: Int,
+        expectedDuration: Double,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            do {
+                let asset = AVURLAsset(url: url)
+                let durCM = try await asset.load(.duration)
+                let actualDur = CMTimeGetSeconds(durCM)
+                guard actualDur.isFinite && actualDur > 0 else {
+                    return "Invalid duration"
+                }
+                if expectedDuration > 0 {
+                    let tol = max(2.5, expectedDuration * 0.05)
+                    if abs(actualDur - expectedDuration) > tol {
+                        return "Duration mismatch"
+                    }
+                }
+
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                guard !videoTracks.isEmpty else {
+                    return "No video track"
+                }
+                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+                if expectAudioTrackCount > 0 && audioTracks.count < expectAudioTrackCount {
+                    return "Missing audio track (\(audioTracks.count)/\(expectAudioTrackCount))"
+                }
+
+                let reader = try AVAssetReader(asset: asset)
+
+                // Decoded video output (NOT nil!)
+                let videoSettings: [String: Any] = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                ]
+                var videoOutputs: [AVAssetReaderTrackOutput] = []
+                for vt in videoTracks {
+                    let vo = AVAssetReaderTrackOutput(track: vt, outputSettings: videoSettings)
+                    vo.alwaysCopiesSampleData = false
+                    guard reader.canAdd(vo) else { return "Cannot add video reader output" }
+                    reader.add(vo)
+                    videoOutputs.append(vo)
+                }
+
+                // Decoded audio outputs for ALL audio tracks (NOT nil!)
+                let audioSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM
+                ]
+                var audioOutputs: [AVAssetReaderTrackOutput] = []
+                for at in audioTracks {
+                    let ao = AVAssetReaderTrackOutput(track: at, outputSettings: audioSettings)
+                    ao.alwaysCopiesSampleData = false
+                    guard reader.canAdd(ao) else { return "Cannot add audio reader output" }
+                    reader.add(ao)
+                    audioOutputs.append(ao)
+                }
+
+                guard reader.startReading() else {
+                    return "Reader failed to start"
+                }
+
+                // Decode every video track to EOF with autoreleasepool & pause check every ~30 frames
+                var videoFramesRead = 0
+                for vo in videoOutputs {
+                    var trackFrames = 0
+                    while true {
+                        if trackFrames % 30 == 0 && isCancelled() {
+                            reader.cancelReading()
+                            return "Cancelled"
+                        }
+                        var gotSample = false
+                        autoreleasepool {
+                            if vo.copyNextSampleBuffer() != nil {
+                                gotSample = true
+                            }
+                        }
+                        if !gotSample { break }
+                        trackFrames += 1
+                        videoFramesRead += 1
+                    }
+                    if trackFrames == 0 {
+                        reader.cancelReading()
+                        return "0 decoded video frames"
+                    }
+                }
+
+                // Decode every audio track to EOF
+                for (i, ao) in audioOutputs.enumerated() {
+                    var trackBuffers = 0
+                    while true {
+                        if trackBuffers % 30 == 0 && isCancelled() {
+                            reader.cancelReading()
+                            return "Cancelled"
+                        }
+                        var gotSample = false
+                        autoreleasepool {
+                            if ao.copyNextSampleBuffer() != nil {
+                                gotSample = true
+                            }
+                        }
+                        if !gotSample { break }
+                        trackBuffers += 1
+                    }
+                    if expectAudioTrackCount > 0 && trackBuffers == 0 {
+                        reader.cancelReading()
+                        return "Audio track \(i + 1) undecodable"
+                    }
+                }
+
+                if reader.status != .completed {
+                    return reader.error?.localizedDescription ?? "Incomplete decode (\(reader.status.rawValue))"
+                }
+                if videoFramesRead == 0 {
+                    return "No decoded video frames"
+                }
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
+    }
+
     private func runHandBrake(hb: String, args: [String], tempFile: URL, onProgress: @escaping @Sendable (Double) -> Void) async -> Int32 {
         await Task.detached(priority: .userInitiated) {
+            // Re-verify Developer ID signature immediately before launching HandBrakeCLI (TOCTOU protection)
+            guard Self.isOfficialHandBrakeBinary(at: hb, teamID: Self.handBrakeTeamID) else {
+                return -2
+            }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: hb)
             p.arguments = args
@@ -2589,19 +3421,23 @@ struct ContentView: View {
                 NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            vm.refreshFullDiskAccessStatus()
-        }
         .sheet(isPresented: $showManual) {
             manualSheet
-        }
-        .sheet(isPresented: $vm.showFDAGuideSheet) {
-            fdaGuideSheet
         }
         .alert("請手動清空垃圾桶", isPresented: $vm.showEmptyTrashReminder) {
             Button("我知道了", role: .cancel) {}
         } message: {
-            Text("Low Space 模式已將 \(vm.emptyTrashReminderCount) 個壓縮完成的原檔移至垃圾桶，但因 macOS 權限限制無法自動永久刪除。請手動清空垃圾桶以釋放磁碟空間。")
+            Text("Low Space 模式本工作階段已將 \(vm.emptyTrashReminderCount) 個壓縮完成的原檔移至垃圾桶。請手動清空垃圾桶以釋放磁碟空間（SmartShrink 不會永久刪除檔案，亦不會存取或清空垃圾桶）。")
+        }
+        .alert(vm.lowDiskAlertTitle, isPresented: $vm.showLowDiskAlert) {
+            Button("我知道了", role: .cancel) {}
+        } message: {
+            Text(vm.lowDiskAlertMessage)
+        }
+        .alert("復原結果", isPresented: $vm.showUndoSummaryAlert) {
+            Button("確定", role: .cancel) {}
+        } message: {
+            Text(vm.undoSummaryMessage)
         }
     }
 
@@ -2663,14 +3499,14 @@ struct ContentView: View {
                     Text("SmartShrink")
                         .font(.system(size: 18, weight: .bold, design: .rounded))
                         .tracking(-0.4)
-                    Text("4.1")
+                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.primary.opacity(0.07), in: Capsule())
                 }
-                Text("Apple Silicon 離線照片與影片智慧壓縮 • 保留原解析度、HDR 與 EXIF/GPS")
+                Text("Apple Silicon 離線照片與影片智慧壓縮 • HEIC→JPG 不保留 Depth/HDR Gain Map")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
@@ -2716,9 +3552,13 @@ struct ContentView: View {
                     .font(.system(size: 18))
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("尚未安裝影片引擎 (HandBrakeCLI) — 照片已可直接使用")
+                    Text(vm.unverifiedHBPathFound != nil
+                         ? "偵測到未經官方簽章的 HandBrakeCLI（已忽略），請下載官方簽章版"
+                         : "尚未安裝官方簽章影片引擎 (HandBrakeCLI) — 照片已可直接使用")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text(vm.installError ?? "點擊自動下載並驗證官方 Apple 簽章的 HandBrakeCLI（無需 Homebrew）")
+                    Text(vm.installError ?? (vm.unverifiedHBPathFound != nil
+                         ? "已忽略：\(vm.unverifiedHBPathFound!)（如 Homebrew ad-hoc 版）。點擊下載並驗證官方 Developer ID 版本。"
+                         : "點擊自動下載並驗證官方 Developer ID 簽章的 HandBrakeCLI（Team 5X9DE89KYV）"))
                         .font(.system(size: 11))
                         .foregroundStyle(vm.installError != nil ? .red : .secondary)
                 }
@@ -2738,7 +3578,7 @@ struct ContentView: View {
     // MARK: - Translucent Settings Ribbon
 
     private var settingsRibbon: some View {
-        let formatAndPathLocked = vm.isProcessing || (vm.isPaused && vm.queuedCount > 0)
+        let settingsLocked = vm.isBatchSettingsLocked
         return HStack(spacing: 12) {
             // Photo Format Picker
             HStack(spacing: 5) {
@@ -2755,7 +3595,7 @@ struct ContentView: View {
                 .controlSize(.large)
                 .frame(width: 185)
             }
-            .disabled(formatAndPathLocked)
+            .disabled(settingsLocked)
 
             Divider().frame(height: 18)
 
@@ -2774,11 +3614,11 @@ struct ContentView: View {
                 .controlSize(.large)
                 .frame(width: 255)
             }
-            .disabled(vm.isProcessing)
+            .disabled(settingsLocked)
 
             Spacer()
 
-            // Low Space Mode Toggle (main screen, ALWAYS defaults OFF on every launch; can be toggled while paused)
+            // Low Space Mode Toggle (main screen, ALWAYS defaults OFF on every launch; locked while queue non-empty)
             Button {
                 withAnimation(fluidSpring) {
                     vm.lowSpaceMode.toggle()
@@ -2792,8 +3632,8 @@ struct ContentView: View {
                 }
             }
             .buttonStyle(FluidGlassButtonStyle(prominentTint: vm.lowSpaceMode ? .red : nil))
-            .disabled(vm.isProcessing)
-            .help("開啟後，每個檔案壓縮並驗證成功會立即將原檔移至垃圾桶並嘗試永久刪除（每次重新開啟 App 都會自動回到一般模式）")
+            .disabled(settingsLocked)
+            .help("開啟後，每個檔案壓縮並驗證成功會將原檔移至 macOS 垃圾桶，不會永久刪除（每次重新開啟 App 都會自動回到一般模式）")
 
             // Output Folder Selector
             if vm.customOutputDir != nil {
@@ -2801,7 +3641,7 @@ struct ContentView: View {
                     vm.resetToSameFolder()
                 }
                 .buttonStyle(FluidGlassButtonStyle())
-                .disabled(formatAndPathLocked)
+                .disabled(settingsLocked)
             }
 
             Button {
@@ -2813,34 +3653,20 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(FluidGlassButtonStyle())
-            .disabled(formatAndPathLocked)
+            .disabled(settingsLocked)
 
-            // Advanced Options Popover (3 toggles)
+            // Advanced Options Popover
             Button {
                 showAdvancedOptions.toggle()
             } label: {
                 Label("選項", systemImage: "slider.horizontal.3")
             }
             .buttonStyle(FluidGlassButtonStyle(prominentTint: showAdvancedOptions ? .accentColor : nil))
-            .disabled(vm.isProcessing)
+            .disabled(settingsLocked)
             .popover(isPresented: $showAdvancedOptions, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("壓縮選項")
                         .font(.system(size: 13, weight: .semibold))
-
-                    Toggle(isOn: $vm.shrinkRAWPhotos) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("壓縮相機 RAW 檔案")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text(".ARW / .DNG / .CR3 / .NEF → 10-bit P3 HEIC")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                    Divider()
 
                     Toggle(isOn: $vm.skipSloMoAndCinematic) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -2853,43 +3679,9 @@ struct ContentView: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
-
-                    Divider()
-
-                    Toggle(isOn: Binding(
-                        get: { vm.hasFullDiskAccess },
-                        set: { _ in
-                            vm.refreshFullDiskAccessStatus()
-                            showAdvancedOptions = false
-                            vm.openFullDiskAccessSettings()
-                            vm.showFDAGuideSheet = true
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text("完整磁碟取用權限")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                Text(vm.hasFullDiskAccess ? "已授權" : "未授權")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : .secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(
-                                        (vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : Color.secondary)
-                                            .opacity(0.14),
-                                        in: Capsule()
-                                    )
-                            }
-                            Text("減少資料夾權限彈窗，並讓 Low Space 直接永久刪除垃圾桶檔案")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
                 }
                 .padding(16)
-                .frame(width: 320)
+                .frame(width: 300)
             }
         }
         .padding(.horizontal, 14)
@@ -2987,7 +3779,7 @@ struct ContentView: View {
 
                     // Clean Format Chips
                     HStack(spacing: 6) {
-                        ForEach(["HEIC", "JPG", "PNG", "RAW", "MP4", "MOV", "MKV"], id: \.self) { fmt in
+                        ForEach(["HEIC", "JPG", "PNG", "TIFF", "MP4", "MOV", "MKV"], id: \.self) { fmt in
                             Text(fmt)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .tracking(0.4)
@@ -3257,6 +4049,24 @@ struct ContentView: View {
                 }
                 .buttonStyle(FluidPrimaryButtonStyle())
                 .disabled(vm.isProcessing || vm.isStopping || vm.queuedCount == 0)
+
+                if !vm.isProcessing && !vm.isStopping && vm.isPaused && vm.queuedCount > 0 {
+                    Button {
+                        vm.discardPausedQueue()
+                    } label: {
+                        Label("取消剩餘佇列", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(FluidGlassButtonStyle(prominentTint: .red))
+                }
+            }
+
+            if !vm.isProcessing && !vm.isStopping && vm.canUndoLastMove {
+                Button {
+                    vm.undoLastMoves()
+                } label: {
+                    Label("復原上次搬移", systemImage: "arrow.uturn.backward.circle")
+                }
+                .buttonStyle(FluidGlassButtonStyle(prominentTint: .orange))
             }
 
             if !vm.isProcessing && !vm.isStopping && vm.totalJobsCount > 0 {
@@ -3284,74 +4094,6 @@ struct ContentView: View {
                 .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
                 .frame(height: 0.5)
         }
-    }
-
-    // MARK: - Full Disk Access Guided Sheet
-
-    private var fdaGuideSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: vm.hasFullDiskAccess ? "checkmark.shield.fill" : "lock.shield.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : .orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(vm.hasFullDiskAccess ? "已取得完整磁碟取用權限" : "手動開啟完整磁碟取用權限")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                    Text(vm.hasFullDiskAccess
-                         ? "SmartShrink 已擁有權限，可減少資料夾彈窗並支援 Low Space 永久刪除。"
-                         : "macOS 安全機制禁止 App 自動開啟此權限，已為你開啟「系統設定」。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            if !vm.hasFullDiskAccess {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("只需 3 個步驟：")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Text("1. 點擊下方「在 Finder 中顯示 SmartShrink.app」。")
-                    Text("2. 在剛開啟的「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」視窗中，將 SmartShrink.app 拖進去（或按「＋」加入）。")
-                    Text("3. 開啟開關並輸入密碼；切回 SmartShrink 後狀態會自動更新為「已授權」。")
-                }
-                .font(.system(size: 12.5))
-                .lineSpacing(3)
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-
-            Text("提示：若之後重新編譯／更新 App（Ad-hoc 簽章版本），macOS 可能會重設此權限，需要再勾選一次。")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 10) {
-                Button {
-                    vm.revealCurrentAppInFinder()
-                } label: {
-                    Label("在 Finder 中顯示 App", systemImage: "folder")
-                }
-                .buttonStyle(FluidGlassButtonStyle())
-
-                Button {
-                    vm.openFullDiskAccessSettings()
-                } label: {
-                    Label("重新開啟系統設定", systemImage: "gearshape")
-                }
-                .buttonStyle(FluidGlassButtonStyle())
-
-                Spacer()
-
-                Button("完成") {
-                    vm.refreshFullDiskAccessStatus()
-                    vm.showFDAGuideSheet = false
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(FluidPrimaryButtonStyle())
-            }
-        }
-        .padding(20)
-        .frame(width: 520)
     }
 
     // MARK: - Manual Sheet
@@ -3419,13 +4161,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var powerOffObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard SingleInstanceGuard.shared.acquireLock() else {
+            SingleInstanceGuard.shared.activateExistingInstance()
+            NSApp.terminate(nil)
+            return
+        }
         ActiveProcessTracker.shared.cleanupLeftoversAndRubbish()
         powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
             queue: .main
         ) { _ in
-            ActiveProcessTracker.shared.cancelAll()
+            ActiveProcessTracker.shared.cancelAll(waitForBackground: true)
+            SingleInstanceGuard.shared.release()
         }
     }
 
@@ -3434,7 +4182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ActiveProcessTracker.shared.cancelAll()
+        ActiveProcessTracker.shared.cancelAll(waitForBackground: true)
+        SingleInstanceGuard.shared.release()
     }
 }
 

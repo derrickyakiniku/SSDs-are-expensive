@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="4.1"
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")"
 APP_NAME="SmartShrink"
 BUNDLE_ID="com.smartshrink.app"
-ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 DMG_STAGING="${BUILD_DIR}/dmg_staging"
@@ -22,6 +22,10 @@ swiftc -O -parse-as-library \
   -framework CoreGraphics \
   -framework CoreImage \
   -framework UniformTypeIdentifiers \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework AudioToolbox \
   -o "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" \
   "${ROOT_DIR}/SmartShrink.swift"
 
@@ -62,8 +66,8 @@ if [ -f "${ROOT_DIR}/readme.txt" ]; then
   cp "${ROOT_DIR}/readme.txt" "${APP_BUNDLE}/Contents/Resources/readme.txt"
 fi
 
-echo "Ad-hoc signing ${APP_BUNDLE}…"
-codesign --force --deep --sign - "${APP_BUNDLE}"
+echo "Ad-hoc signing with Hardened Runtime ${APP_BUNDLE}…"
+codesign --force --options runtime --sign - "${APP_BUNDLE}"
 
 if [ "${1:-}" = "--dmg" ] || [ "${BUILD_DMG:-1}" = "1" ]; then
   echo "Packaging ${DMG_OUT}…"

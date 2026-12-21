@@ -1,0 +1,29 @@
+name: SmartShrink CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build SmartShrink.app (Ad-hoc + Hardened Runtime, no DMG)
+        run: |
+          chmod +x build.sh Tests/run_tests.sh
+          BUILD_DMG=0 ./build.sh
+
+      - name: Verify Hardened Runtime signature and VERSION consistency
+        run: |
+          EXPECTED_VER="$(tr -d '[:space:]' < VERSION)"
+          ACTUAL_VER="$(defaults read build/SmartShrink.app/Contents/Info.plist CFBundleShortVersionString)"
+          test "${EXPECTED_VER}" = "${ACTUAL_VER}"
+          codesign -dv --verbose=2 build/SmartShrink.app 2>&1 | grep -q "runtime"
+
+      - name: Run minimal automated tests (no VideoToolbox / no HandBrakeCLI download)
+        run: ./Tests/run_tests.sh

@@ -3,22 +3,23 @@
 ================================================================
 
 SmartShrink 是一款專為 Apple Silicon (M1 / M2 / M3 / M4+) Mac 打造的
-本地離線照片與影片智慧壓縮工具：保留原解析度、幀率、HDR、色彩與
-EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入超過 10,000 個
-混合檔案／資料夾而不卡頓、不閃退。
+本地離線照片與影片智慧壓縮工具。無法可靠保留的資料（如 Dolby Vision、
+附件字型、多幀／連拍、深度圖或 HDR Gain Map）在 shrink 模式下會預設跳過。
 
 ----------------------------------------------------------------
 一、安裝與首次開啟
 ----------------------------------------------------------------
 1. 將 SmartShrink.app 拖入旁邊的 Applications（應用程式）資料夾。
-2. 如果 macOS 提示「無法開啟」或「Apple 無法驗證」：
-   - 方法 A（推薦，無需終端機）：
+2. 簽章限制說明與首次開啟（Ad-hoc 簽章・未經 Apple 公證）
+   - SmartShrink 使用 Ad-hoc 簽章並啟用 Hardened Runtime，未使用付費
+     Apple Developer ID 憑證，亦未經 Apple Notarization（公證）。
+   - 首次在新 Mac 開啟時，macOS Gatekeeper 會顯示「無法開啟」或
+     「Apple 無法驗證」；重新編譯更新 App 後，macOS 也可能再次詢問資料夾權限。
+   - 請使用 macOS 正式的「仍要打開」流程：
      (1) 雙擊開啟 SmartShrink.app，看到攔截提示後點擊「完成」。
      (2) 開啟「系統設定」→「隱私權與安全性」→ 往下滑。
-     (3) 找到「已封鎖使用 SmartShrink」，點擊「強制開啟」並輸入密碼。
-   - 方法 B（終端機一鍵放行）：
-     開啟「終端機」，貼上執行：
-     xattr -cr /Applications/SmartShrink.app
+     (3) 找到「已封鎖使用 SmartShrink」，點擊「仍要打開」／「強制開啟」並輸入密碼。
+     (4) 完成後，以後直接雙擊即可開啟。
 3. 隱私與離線說明：
    - 照片壓縮使用 macOS 系統內建 ImageIO / CoreImage 硬體引擎，
      開箱即用，100% 離線。
@@ -33,15 +34,16 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
 1. 照片格式下拉選單（左上第 1 個）
    - Photo: HEIC (Best) —— 【預設推薦】
      使用 Apple Silicon 硬體 HEIC 編碼。JPG/PNG/WebP/TIFF 轉為
-     HEIC（q=84%，截圖 q=82%），RAW 轉為 10-bit Display P3 HEIC
-     （q=88%），保留原解析度、方向、EXIF、GPS、色彩描述檔與時間戳記。
+     HEIC（q=84%，截圖 q=82%），保留原解析度、方向、EXIF、GPS、色彩
+     描述檔與時間戳記。RAW 檔案會直接忽略，不壓縮亦不搬移。
    - Photo: JPEG (Compact)
-     直接壓縮為通用 .jpg（q=85%，截圖 q=84%，RAW q=90%）。適合必須
+     直接壓縮為通用 .jpg（q=85%，截圖 q=84%）。適合必須
      傳給不支援 HEIC 的舊裝置或平台。若原圖帶透明通道，會自動改用
      HEIC 避免透明背景變黑。
    - HEIC → JPG (Convert)
      把已有的 .heic / .heif 照片（含先前壓縮過的 *_shrunk.heic）
-     批次轉回高畫質 .jpg（q=92%），完整保留解析度、方向、EXIF 與 GPS。
+     批次轉回高畫質 .jpg（q=92%）。注意：轉為 JPG 後不會保留
+     Depth Map、HDR Gain Map 等輔助影像資料。
 
 2. 影片編碼器下拉選單（左上第 2 個）
    - Video: Hardware x265 (快・日常推薦)
@@ -59,10 +61,13 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
 
 4. Low Space 模式開關（主畫面工具列，預設關閉）
    - 每次開啟 App 永遠預設為一般模式（保留原檔），關閉 App 後不記憶。
-   - 手動開啟後，每完成一個檔案壓縮並通過完整校驗，立即將該原檔移至
-     垃圾桶並嘗試永久刪除（絕不碰觸未完成或被跳過/錯誤的檔案）。
-   - 若因 macOS 權限限制無法自動永久刪除，會在累計移入垃圾桶第 3 個
-     與第 10 個檔案時彈窗提醒你手動清空垃圾桶，之後不再重複提醒。
+   - 手動開啟後，每完成一個檔案壓縮並通過驗證，將該原檔移至 macOS
+     「垃圾桶」（絕對不會永久刪除，亦不會存取或清空垃圾桶）。
+   - 本工作階段累計移入垃圾桶達第 3 個及第 10 個原檔時，各彈窗提醒
+     你手動清空垃圾桶一次（計數不會在第 3 個後重設）。
+   - 若可用磁碟空間低於安全門檻，立即自動暫停批次並只提示一次；
+     僅在 Low Space 模式已開啟且已有原檔移入垃圾桶時提醒清空垃圾桶，
+     處理完成後由你手動點擊「繼續批次」恢復。
 
 5. Output: Next to Original / 自訂輸出資料夾
    - 預設「Next to Original」：壓縮成功的 _shrunk 檔案直接放在原檔案
@@ -72,18 +77,9 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
      該自訂輸出資料夾下。
 
 5. 勾選項
-   - Shrink RAW (.ARW / .DNG / .CR3 / .NEF → 10-bit HEIC)
-     勾選後自動將相機 RAW 檔案解碼並壓為 10-bit P3 HEIC；不勾選則
-     跳過 RAW 檔案（移入 untouched/）。
    - Skip Slo-Mo (>100fps) & Cinematic Videos
      勾選後跳過 100fps 以上慢動作影片與 iPhone 電影級模式影片
      （移入 untouched/），避免遺失慢動作／景深效果。
-   - 完整磁碟取用權限（選項選單內）
-     macOS 安全機制禁止 App 自動修改此權限。切換開關會自動開啟
-     「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」並彈出步驟引導，
-     可一鍵在 Finder 中顯示 SmartShrink.app 拖入授權；授權後可減少
-     資料夾權限彈窗，並讓 Low Space 模式直接永久刪除垃圾桶原檔。
-     切回 SmartShrink 時狀態會自動更新為「已授權」。
 
 6. 拖曳區 & Choose Files or Folders…
    - 支援直接拖入單個或多個檔案、多個資料夾，或檔案＋資料夾混合。
@@ -106,10 +102,14 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
      仍會自動清除。
    - 繼續批次（位於「停止批次」旁邊）：在手動停止／暫停後，一鍵
      恢復處理剩餘佇列。
+   - 取消剩餘佇列（僅在暫停且仍有排隊項目時顯示）：放棄未處理項目
+     並解鎖批次設定。
    - Move Shrunk → REVIEWED：一鍵將本次任務中尚未移動的壓縮成功
      *_shrunk 檔案移動至 REVIEWED/ 子資料夾（保留原相對子目錄結構，
      同名自動加 _2/_3 絕不覆蓋；重複點擊不會巢狀產生 REVIEWED/REVIEWED）。
-   - 清空列表：清空目前介面上的已完成任務（不會刪除磁碟上的任何檔案）。
+   - 復原上次搬移：還原最近一批移至 untouched/、error/ 或 livephoto/
+     的檔案（絕不覆寫現有檔案；每批僅可復原一次）。
+   - 清空列表：僅清除已完成項目（不會清除暫停中的排隊項目，亦不會刪除磁碟檔案）。
 
 9. 使用說明（右上角按鈕）
    - 隨時在 App 內彈窗閱讀本手冊。
@@ -130,7 +130,7 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
      Trip2026/Day1/sub/video.mp4    → Trip2026/untouched/Day1/sub/video.mp4
    - 跳過原因包括：節省空間低於門檻、已足夠小、已為小體積 HEIC
      （< 5 MB）、含 Apple HDR Gain Map 的 HEIC、小於 120 KB 的縮圖、
-     動圖（GIF/APNG/WebP/HEICS）、慢動作、電影級模式、未勾選 RAW 等。
+     動圖（GIF/APNG/WebP/HEICS）、慢動作、電影級模式等。
    - 已存在 _shrunk 配對檔的原檔案會留在主資料夾 _shrunk 旁邊，
      不會誤移入 untouched/。
    - 若 untouched/ 同路徑下已有同名檔案，自動改名為 _2、_3，絕不覆蓋。
@@ -140,25 +140,31 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
      Trip2026/Day1/bad.jpg          → Trip2026/error/Day1/bad.jpg
    - 包括無法解碼、已損壞、解析度／時長校驗未通過的檔案，方便集中排查。
 
-4. Live Photo 自動去動態
+4. Live Photo 安全分流（移至 livephoto/，不刪除、不進垃圾桶）
    - 若同目錄下同時存在同名的靜態圖（.heic/.heif）與動態影片（.mov），
-     SmartShrink 會自動將動態 .mov 檔案移至 macOS「垃圾桶」（資料夾內
-     立即清理乾淨，若後悔可在垃圾桶找回），靜態 .heic 照片按正常
-     規則處理。
+     SmartShrink 會把動態 .mov 排入佇列，於批次執行時安全搬移至
+     livephoto/（保留相對子目錄結構；若選了自訂輸出資料夾則建在該
+     資料夾下），不刪除也不移至垃圾桶，方便你自行管理；後續掃描會
+     略過 livephoto/ 避免重複處理或巢狀搬移。靜態 .heic 照片照常處理。
+   - 搬移至 untouched/、error/、livephoto/ 的檔案皆記錄於本次批次，
+     可點擊底部「復原上次搬移」安全還原（絕不覆寫現有檔案）。
 
 ----------------------------------------------------------------
 四、支援的檔案格式
 ----------------------------------------------------------------
-- 照片：JPG / JPEG / JPE、PNG、WebP、TIFF / TIF、BMP、HEIC / HEIF、
-        RAW（ARW、DNG、CR2、CR3、NEF、RAF、ORF、RW2、PEF、SRW）
+- 照片：JPG / JPEG / JPE、PNG、WebP、TIFF / TIF、BMP、HEIC / HEIF
+        （不處理 RAW 檔案，拖入時會直接忽略）
 - 影片：MP4、MOV、M4V、MKV、AVI、MTS、M2TS、TS、WebM、MPG、MPEG、
         VOB、WMV、FLV、F4V、3GP、3G2、OGV、DV、MXF、ASF、RMVB、DIVX
-- 編碼策略：
-  - 影片保留原解析度、原幀率（--vfr）、原長寬比與 HDR（BT.2020/HLG/
-    HDR10）；交錯影片自動反交錯；相容音軌（AAC/AC3/EAC3/MP3）無損
-    複製，PCM/FLAC/DTS/Opus 等自動轉為 Apple CoreAudio ca_aac；
-    靜音影片自動使用 --audio none。
-  - 寫入時先寫隱藏暫存檔 .*.shrunk_tmp_*，通過完整校驗後才原子
-    移動為正式檔案，並保留原檔案建立時間與修改時間。
+- 編碼與驗證策略：
+  - 影片會依編碼器預設跳過 Dolby Vision、附件字型及 best-effort
+    偵測到的 HDR10+ 檔案（不保證百分百偵測）；不宣稱完整保留全部
+    metadata、字幕、旋轉標籤或 HDR10+。
+  - 照片在一般模式與 Low Space 模式皆強制完整像素解碼並核對尺寸、
+    EXIF Orientation（合理容差）及既有 DateTimeOriginal / GPS。
+  - Low Space 模式於原檔移至垃圾桶前，會使用 AVFoundation 完整解碼
+    輸出影片及全部音軌（無需 ffmpeg），驗證失敗即保留原檔。
+  - 僅接受官方 Developer ID 簽章及 Team ID 5X9DE89KYV 的 HandBrakeCLI
+    （會忽略 Homebrew ad-hoc 版本），並在每次啟動前重新驗證簽章。
 
 ================================================================
