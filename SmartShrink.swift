@@ -265,9 +265,9 @@ final class ActiveProcessTracker: @unchecked Sendable {
     private let lock = NSLock()
     private var currentProcess: Process?
     private var activeTempFiles = Set<URL>()
+    private var journaledDirs = Set<String>()
     private var cancelled = false
     private var supportDirCreated = false
-    private var lastJournalWrite: TimeInterval = 0
 
     private static let supportDir: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -278,52 +278,64 @@ final class ActiveProcessTracker: @unchecked Sendable {
         supportDir.appendingPathComponent("active_temps.json")
     }
 
-    private func persistJournalLocked(force: Bool) {
+    private func writeJournalDirsLocked() {
         let fm = FileManager.default
-        if activeTempFiles.isEmpty {
+        if journaledDirs.isEmpty {
             try? fm.removeItem(at: Self.journalURL)
-            lastJournalWrite = 0
-            // Keep Application Support tidy if SmartShrink/ is completely empty
             if let contents = try? fm.contentsOfDirectory(atPath: Self.supportDir.path), contents.isEmpty {
                 try? fm.removeItem(at: Self.supportDir)
                 supportDirCreated = false
             }
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        if !force && (now - lastJournalWrite) < 0.25 {
-            return
-        }
-        lastJournalWrite = now
         if !supportDirCreated {
             try? fm.createDirectory(at: Self.supportDir, withIntermediateDirectories: true)
             supportDirCreated = true
         }
-        let paths = activeTempFiles.map { $0.path }
-        if let data = try? JSONEncoder().encode(paths) {
+        let dirs = Array(journaledDirs)
+        if let data = try? JSONEncoder().encode(dirs) {
             try? data.write(to: Self.journalURL, options: .atomic)
         }
     }
 
-    /// Sweeps any unfinished temp files recorded before a crash/reboot and stale DMG download rubbish.
+    /// Sweeps any unfinished `.shrunk_tmp_` files recorded before a crash/reboot and stale DMG download rubbish.
     func cleanupLeftoversAndRubbish() {
         let fm = FileManager.default
-        // 1. Delete any unfinished temp files recorded in prior session's crash journal (lock-protected)
-        let journalPaths: [String] = {
+        // 1. Delete any unfinished `.shrunk_tmp_` files inside directories recorded in prior session's crash journal
+        let recordedEntries: [String] = {
             lock.lock()
             defer { lock.unlock() }
             guard let data = try? Data(contentsOf: Self.journalURL),
-                  let paths = try? JSONDecoder().decode([String].self, from: data) else {
+                  let entries = try? JSONDecoder().decode([String].self, from: data) else {
                 return []
             }
             try? fm.removeItem(at: Self.journalURL)
-            lastJournalWrite = 0
-            return paths
+            if activeTempFiles.isEmpty {
+                journaledDirs.removeAll()
+            } else {
+                writeJournalDirsLocked()
+            }
+            return entries
         }()
-        for p in journalPaths {
-            try? fm.removeItem(atPath: p)
+
+        for entry in recordedEntries {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: entry, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    if let items = try? fm.contentsOfDirectory(atPath: entry) {
+                        for name in items where name.hasPrefix(".") && name.contains(".shrunk_tmp_") {
+                            let fullPath = (entry as NSString).appendingPathComponent(name)
+                            try? fm.removeItem(atPath: fullPath)
+                        }
+                    }
+                } else if (entry as NSString).lastPathComponent.contains(".shrunk_tmp_") {
+                    // Backwards-compatible cleanup if an older journal recorded a direct temp file path
+                    try? fm.removeItem(atPath: entry)
+                }
+            }
         }
-        // 2. Clean stale engine download DMGs / mount dirs in tmp
+
+        // 2. Clean stale engine download DMGs / mount dirs in per-user temporaryDirectory
         let tmpDir = fm.temporaryDirectory
         if let entries = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil, options: []) {
             for entry in entries {
@@ -340,6 +352,7 @@ final class ActiveProcessTracker: @unchecked Sendable {
                 }
             }
         }
+
         // 3. Remove empty SmartShrink support folder if nothing inside
         lock.lock()
         if let contents = try? fm.contentsOfDirectory(atPath: Self.supportDir.path), contents.isEmpty {
@@ -356,32 +369,40 @@ final class ActiveProcessTracker: @unchecked Sendable {
     }
 
     func registerTempFile(_ url: URL) {
+        let dirPath = url.standardizedFileURL.deletingLastPathComponent().path
         lock.lock()
         activeTempFiles.insert(url)
-        persistJournalLocked(force: false)
+        if journaledDirs.insert(dirPath).inserted {
+            // Writes synchronously BEFORE the first temp file in this folder is created (100% crash-safe, O(folders) writes)
+            writeJournalDirsLocked()
+        }
         lock.unlock()
     }
 
     func unregisterTempFile(_ url: URL) {
         lock.lock()
         activeTempFiles.remove(url)
-        persistJournalLocked(force: false)
+        if activeTempFiles.isEmpty && !journaledDirs.isEmpty {
+            journaledDirs.removeAll()
+            writeJournalDirsLocked()
+        }
         lock.unlock()
     }
 
     func registerVideoProcess(_ process: Process, tempFile: URL) {
+        let dirPath = tempFile.standardizedFileURL.deletingLastPathComponent().path
         lock.lock()
         currentProcess = process
         activeTempFiles.insert(tempFile)
-        persistJournalLocked(force: true)
+        if journaledDirs.insert(dirPath).inserted {
+            writeJournalDirsLocked()
+        }
         lock.unlock()
     }
 
-    func clearVideoProcess(tempFile: URL) {
+    func clearVideoProcess() {
         lock.lock()
         currentProcess = nil
-        activeTempFiles.remove(tempFile)
-        persistJournalLocked(force: true)
         lock.unlock()
     }
 
@@ -399,7 +420,8 @@ final class ActiveProcessTracker: @unchecked Sendable {
         let temps = Array(activeTempFiles)
         currentProcess = nil
         activeTempFiles.removeAll()
-        persistJournalLocked(force: true)
+        journaledDirs.removeAll()
+        writeJournalDirsLocked()
         lock.unlock()
 
         if let proc, proc.isRunning {
@@ -804,6 +826,7 @@ class ShrinkViewModel: ObservableObject {
     @Published var videoMode: VideoEncodeMode = .hardware
     @Published var photoFormat: PhotoOutputFormat = .heic
     @Published var isProcessing: Bool = false
+    @Published var isStopping: Bool = false
     @Published var isPaused: Bool = false
     @Published var customOutputDir: URL? = nil
     @Published var lowSpaceMode: Bool = false // Session-only; ALWAYS resets to Normal Mode on every launch!
@@ -1084,12 +1107,15 @@ class ShrinkViewModel: ObservableObject {
                 try? FileManager.default.removeItem(at: mountPoint)
             }
 
-            try await runSimple("/usr/bin/hdiutil", ["attach", tmpDMG.path, "-nobrowse", "-quiet", "-mountpoint", mountPoint.path])
+            try await runSimple("/usr/bin/hdiutil", ["attach", tmpDMG.path, "-readonly", "-noautoopen", "-nobrowse", "-quiet", "-mountpoint", mountPoint.path])
 
             let srcCLI = mountPoint.appendingPathComponent("HandBrakeCLI")
-            guard FileManager.default.fileExists(atPath: srcCLI.path) else {
+            let vals = try? srcCLI.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard FileManager.default.fileExists(atPath: srcCLI.path),
+                  vals?.isRegularFile == true,
+                  vals?.isSymbolicLink != true else {
                 throw NSError(domain: "SmartShrink", code: 2,
-                              userInfo: [NSLocalizedDescriptionKey: "HandBrakeCLI binary not found inside DMG"])
+                              userInfo: [NSLocalizedDescriptionKey: "Valid HandBrakeCLI regular binary not found inside DMG"])
             }
 
             try await verifyOfficialHandBrakeSignature(at: srcCLI.path)
@@ -1098,7 +1124,7 @@ class ShrinkViewModel: ObservableObject {
             try? FileManager.default.removeItem(atPath: targetBin)
             try FileManager.default.copyItem(at: srcCLI, to: URL(fileURLWithPath: targetBin))
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetBin)
-            _ = try? await runSimple("/usr/bin/xattr", ["-d", "com.apple.quarantine", targetBin])
+            _ = try? await runSimple("/usr/bin/xattr", ["-d", "com.apple.quarantine", "--", targetBin])
 
             installStatus = "Installed verified HandBrakeCLI!"
             isInstallingEngine = false
@@ -1118,16 +1144,23 @@ class ShrinkViewModel: ObservableObject {
     }
 
     private func verifyOfficialHandBrakeSignature(at binaryPath: String) async throws {
-        try await runSimple("/usr/bin/codesign", ["--verify", "--strict", binaryPath])
+        try await runSimple("/usr/bin/codesign", ["--verify", "--deep", "--strict", binaryPath])
         let expectedTeam = Self.handBrakeTeamID
         let info = try await runCapturingOutput("/usr/bin/codesign", ["-dv", "--verbose=2", binaryPath])
-        guard info.contains("TeamIdentifier=\(expectedTeam)") else {
+        guard info.contains("TeamIdentifier=\(expectedTeam)"),
+              info.contains("Authority=Developer ID Application:") else {
             throw NSError(
                 domain: "SmartShrink",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Signature mismatch: binary not signed by HandBrake (\(expectedTeam))."]
+                userInfo: [NSLocalizedDescriptionKey: "Signature mismatch: binary not Developer ID signed by HandBrake (\(expectedTeam))."]
             )
         }
+    }
+
+    nonisolated static func isTrustedHandBrakeDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased() else { return false }
+        return host == "github.com" || host == "objects.githubusercontent.com" || host.hasSuffix(".githubusercontent.com")
     }
 
     private func resolveLatestDMGURL() async throws -> URL {
@@ -1147,7 +1180,8 @@ class ShrinkViewModel: ObservableObject {
                    name.hasPrefix("HandBrakeCLI-"),
                    name.hasSuffix(".dmg"),
                    let dl = asset["browser_download_url"] as? String,
-                   let url = URL(string: dl) {
+                   let url = URL(string: dl),
+                   Self.isTrustedHandBrakeDownloadURL(url) {
                     return url
                 }
             }
@@ -1470,25 +1504,17 @@ class ShrinkViewModel: ObservableObject {
 
     /// Stops active encoding safely while keeping the working queue & completed cache intact so Resume continues right where it left off.
     func cancelBatch() {
-        guard isProcessing else { return }
+        guard isProcessing && !isStopping else { return }
+        isStopping = true
         cancelBatchRequested = true
         isPaused = true
         ActiveProcessTracker.shared.stopForPause()
-        for i in allJobs.indices where allJobs[i].state == .running {
-            if let out = allJobs[i].outputURL {
-                pathAllocator.release(out)
-                allJobs[i].outputURL = nil
-            }
-            allJobs[i].state = .queued
-            allJobs[i].status = "已暫停（等待繼續）"
-            allJobs[i].progress = 0
-        }
         flushUISnapshot()
     }
 
     /// Resumes processing the paused queue from the remaining unfinished items without re-scanning folders.
     func resumeBatch() {
-        guard !isProcessing else { return }
+        guard !isProcessing && !isStopping else { return }
         let hasRemaining = allJobs.contains { $0.state == .queued }
         guard hasRemaining else {
             isPaused = false
@@ -1501,13 +1527,12 @@ class ShrinkViewModel: ObservableObject {
     }
 
     func clearFinished() {
-        guard !isProcessing else { return }
-        allJobs.removeAll { $0.state == .done || $0.state == .error || $0.state == .skipped }
-        existingInputPaths = Set(allJobs.map { $0.inputURL.path })
-        if !allJobs.contains(where: { $0.state == .queued }) {
-            isPaused = false
-            pathAllocator.reset()
-        }
+        guard !isProcessing && !isStopping else { return }
+        allJobs.removeAll()
+        existingInputPaths.removeAll()
+        isPaused = false
+        cancelBatchRequested = false
+        pathAllocator.reset()
         displayLimit = 200
         flushUISnapshot()
     }
@@ -1564,7 +1589,12 @@ class ShrinkViewModel: ObservableObject {
             defer {
                 stopUITimer()
                 endPreventingSleep()
+                isStopping = false
                 isProcessing = false
+                if !allJobs.contains(where: { $0.state == .queued }) {
+                    isPaused = false
+                }
+                flushUISnapshot()
             }
 
             // Loop until no queued items remain (supports dropping additional folders mid-run!)
@@ -1643,17 +1673,22 @@ class ShrinkViewModel: ObservableObject {
                             customOutputDir: customDir
                         )
 
+                        let wasAbortedByCancel = (outcome.status == "Cancelled")
+                            || (ActiveProcessTracker.shared.isCancelled && outcome.state != .done)
+
                         // Low Space Mode: delete original ONLY after shrunk output is verified on disk
                         var lowSpaceResult: LowSpaceRemovalResult? = nil
-                        if isLowSpace, outcome.state == .done,
+                        if !wasAbortedByCancel, isLowSpace, outcome.state == .done,
                            let outURL = outcome.outputURL,
                            FileManager.default.fileExists(atPath: outURL.path) {
                             lowSpaceResult = removeOriginalForLowSpace(snap.url)
                         }
 
-                        // Move skipped files -> `untouched/`, corrupt/failed media -> `error/` (preserving relative folder structure)
+                        // Move skipped files -> `untouched/`, corrupt/failed media -> `error/` (NEVER move if aborted mid-pause!)
                         let finalMovedDest: URL?
-                        if outcome.state == .skipped && outcome.status != "Cancelled" {
+                        if wasAbortedByCancel {
+                            finalMovedDest = nil
+                        } else if outcome.state == .skipped {
                             finalMovedDest = FolderRouter.moveIntoBucket(
                                 fileURL: snap.url,
                                 bucket: "untouched",
@@ -1674,7 +1709,7 @@ class ShrinkViewModel: ObservableObject {
                         let removalResult = lowSpaceResult
                         await MainActor.run {
                             guard idx < self.allJobs.count else { return }
-                            if self.cancelBatchRequested && outcome.state != .done {
+                            if wasAbortedByCancel {
                                 if let out = outcome.outputURL {
                                     allocator.release(out)
                                 }
@@ -2021,6 +2056,12 @@ class ShrinkViewModel: ObservableObject {
         allJobs[idx].progress = 0.08
         markUIDirty()
 
+        ActiveProcessTracker.shared.registerTempFile(tempURL)
+        defer {
+            ActiveProcessTracker.shared.unregisterTempFile(tempURL)
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+
         let args = [
             "-i", inputURL.path,
             "-o", tempURL.path,
@@ -2043,7 +2084,6 @@ class ShrinkViewModel: ObservableObject {
         }
 
         if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
-            try? FileManager.default.removeItem(at: tempURL)
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
             allJobs[idx].state = .queued
@@ -2054,7 +2094,6 @@ class ShrinkViewModel: ObservableObject {
         }
 
         guard exitCode == 0, FileManager.default.fileExists(atPath: tempURL.path) else {
-            try? FileManager.default.removeItem(at: tempURL)
             pathAllocator.release(outURL)
             allJobs[idx].outputURL = nil
             allJobs[idx].movedToURL = FolderRouter.moveIntoBucket(fileURL: inputURL, bucket: "error", rootFolderURL: rootFolderURL, customOutputDir: customOutputDir)
@@ -2071,6 +2110,15 @@ class ShrinkViewModel: ObservableObject {
 
         let newBytes = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? Int64) ?? 0
         let verify = await scanVideo(tempURL, origBytes: newBytes, hb: hb)
+        if cancelBatchRequested || ActiveProcessTracker.shared.isCancelled {
+            pathAllocator.release(outURL)
+            allJobs[idx].outputURL = nil
+            allJobs[idx].state = .queued
+            allJobs[idx].status = "已暫停（等待繼續）"
+            allJobs[idx].progress = 0
+            markUIDirty()
+            return
+        }
         let resOK = (verify.width == scan.width && verify.height == scan.height)
         let durOK = (scan.durSec == 0) || (abs(verify.durSec - scan.durSec) <= 2.5)
         guard resOK && durOK else {
@@ -2151,7 +2199,7 @@ class ShrinkViewModel: ObservableObject {
             defer {
                 handle.readabilityHandler = nil
                 try? handle.close()
-                ActiveProcessTracker.shared.clearVideoProcess(tempFile: tempFile)
+                ActiveProcessTracker.shared.clearVideoProcess()
             }
             do {
                 try p.run()
@@ -2690,7 +2738,8 @@ struct ContentView: View {
     // MARK: - Translucent Settings Ribbon
 
     private var settingsRibbon: some View {
-        HStack(spacing: 12) {
+        let formatAndPathLocked = vm.isProcessing || (vm.isPaused && vm.queuedCount > 0)
+        return HStack(spacing: 12) {
             // Photo Format Picker
             HStack(spacing: 5) {
                 Image(systemName: "photo")
@@ -2706,7 +2755,7 @@ struct ContentView: View {
                 .controlSize(.large)
                 .frame(width: 185)
             }
-            .disabled(vm.isProcessing)
+            .disabled(formatAndPathLocked)
 
             Divider().frame(height: 18)
 
@@ -2729,7 +2778,7 @@ struct ContentView: View {
 
             Spacer()
 
-            // Low Space Mode Toggle (main screen, ALWAYS defaults OFF on every launch)
+            // Low Space Mode Toggle (main screen, ALWAYS defaults OFF on every launch; can be toggled while paused)
             Button {
                 withAnimation(fluidSpring) {
                     vm.lowSpaceMode.toggle()
@@ -2752,7 +2801,7 @@ struct ContentView: View {
                     vm.resetToSameFolder()
                 }
                 .buttonStyle(FluidGlassButtonStyle())
-                .disabled(vm.isProcessing)
+                .disabled(formatAndPathLocked)
             }
 
             Button {
@@ -2764,9 +2813,9 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(FluidGlassButtonStyle())
-            .disabled(vm.isProcessing)
+            .disabled(formatAndPathLocked)
 
-            // Advanced Options Popover (keeps exact 2 toggles tidy!)
+            // Advanced Options Popover (3 toggles)
             Button {
                 showAdvancedOptions.toggle()
             } label: {
@@ -3196,10 +3245,10 @@ struct ContentView: View {
                 Button {
                     vm.cancelBatch()
                 } label: {
-                    Label("停止批次", systemImage: "stop.circle.fill")
+                    Label(vm.isStopping ? "正在暫停…" : "停止批次", systemImage: "stop.circle.fill")
                 }
                 .buttonStyle(FluidGlassButtonStyle(prominentTint: .red))
-                .disabled(!vm.isProcessing)
+                .disabled(!vm.isProcessing || vm.isStopping)
 
                 Button {
                     vm.resumeBatch()
@@ -3207,10 +3256,10 @@ struct ContentView: View {
                     Label("繼續批次", systemImage: "play.circle.fill")
                 }
                 .buttonStyle(FluidPrimaryButtonStyle())
-                .disabled(vm.isProcessing || vm.queuedCount == 0)
+                .disabled(vm.isProcessing || vm.isStopping || vm.queuedCount == 0)
             }
 
-            if !vm.isProcessing && vm.totalJobsCount > 0 {
+            if !vm.isProcessing && !vm.isStopping && vm.totalJobsCount > 0 {
                 if vm.unmovedShrunkCount > 0 {
                     Button {
                         vm.moveAllShrunkToReviewed()
