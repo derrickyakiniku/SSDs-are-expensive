@@ -807,6 +807,8 @@ class ShrinkViewModel: ObservableObject {
     @Published var isPaused: Bool = false
     @Published var customOutputDir: URL? = nil
     @Published var lowSpaceMode: Bool = false // Session-only; ALWAYS resets to Normal Mode on every launch!
+    @Published var hasFullDiskAccess: Bool = false
+    @Published var showFDAGuideSheet: Bool = false
     @Published var showEmptyTrashReminder: Bool = false
     @Published var emptyTrashReminderCount: Int = 0
     private var trashedPendingCount: Int = 0
@@ -840,7 +842,40 @@ class ShrinkViewModel: ObservableObject {
     init() {
         raiseFileDescriptorLimit()
         ActiveProcessTracker.shared.cleanupLeftoversAndRubbish()
+        refreshFullDiskAccessStatus()
         refreshEngineStatus()
+    }
+
+    /// Checks whether macOS Full Disk Access (FDA) is granted using a silent, non-prompting read probe.
+    nonisolated static func checkFullDiskAccess() -> Bool {
+        let userTCC = NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db"
+        let sysTCC = "/Library/Application Support/com.apple.TCC/TCC.db"
+        for path in [sysTCC, userTCC] {
+            let fd = Darwin.open(path, O_RDONLY)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return true
+            }
+            if errno == EACCES || errno == EPERM {
+                return false
+            }
+        }
+        return false
+    }
+
+    func refreshFullDiskAccessStatus() {
+        hasFullDiskAccess = Self.checkFullDiskAccess()
+    }
+
+    func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func revealCurrentAppInFinder() {
+        let appURL = Bundle.main.bundleURL
+        NSWorkspace.shared.activateFileViewerSelecting([appURL])
     }
 
     private func recordLowSpaceDeletionResult(_ result: LowSpaceRemovalResult) {
@@ -2506,8 +2541,14 @@ struct ContentView: View {
                 NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.refreshFullDiskAccessStatus()
+        }
         .sheet(isPresented: $showManual) {
             manualSheet
+        }
+        .sheet(isPresented: $vm.showFDAGuideSheet) {
+            fdaGuideSheet
         }
         .alert("請手動清空垃圾桶", isPresented: $vm.showEmptyTrashReminder) {
             Button("我知道了", role: .cancel) {}
@@ -2763,9 +2804,43 @@ struct ContentView: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+
+                    Divider()
+
+                    Toggle(isOn: Binding(
+                        get: { vm.hasFullDiskAccess },
+                        set: { _ in
+                            vm.refreshFullDiskAccessStatus()
+                            showAdvancedOptions = false
+                            vm.openFullDiskAccessSettings()
+                            vm.showFDAGuideSheet = true
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text("完整磁碟取用權限")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(vm.hasFullDiskAccess ? "已授權" : "未授權")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : .secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        (vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : Color.secondary)
+                                            .opacity(0.14),
+                                        in: Capsule()
+                                    )
+                            }
+                            Text("減少資料夾權限彈窗，並讓 Low Space 直接永久刪除垃圾桶檔案")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
                 }
                 .padding(16)
-                .frame(width: 300)
+                .frame(width: 320)
             }
         }
         .padding(.horizontal, 14)
@@ -3160,6 +3235,74 @@ struct ContentView: View {
                 .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
                 .frame(height: 0.5)
         }
+    }
+
+    // MARK: - Full Disk Access Guided Sheet
+
+    private var fdaGuideSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: vm.hasFullDiskAccess ? "checkmark.shield.fill" : "lock.shield.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(vm.hasFullDiskAccess ? Color(red: 0.12, green: 0.72, blue: 0.45) : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(vm.hasFullDiskAccess ? "已取得完整磁碟取用權限" : "手動開啟完整磁碟取用權限")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                    Text(vm.hasFullDiskAccess
+                         ? "SmartShrink 已擁有權限，可減少資料夾彈窗並支援 Low Space 永久刪除。"
+                         : "macOS 安全機制禁止 App 自動開啟此權限，已為你開啟「系統設定」。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            if !vm.hasFullDiskAccess {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("只需 3 個步驟：")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text("1. 點擊下方「在 Finder 中顯示 SmartShrink.app」。")
+                    Text("2. 在剛開啟的「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」視窗中，將 SmartShrink.app 拖進去（或按「＋」加入）。")
+                    Text("3. 開啟開關並輸入密碼；切回 SmartShrink 後狀態會自動更新為「已授權」。")
+                }
+                .font(.system(size: 12.5))
+                .lineSpacing(3)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Text("提示：若之後重新編譯／更新 App（Ad-hoc 簽章版本），macOS 可能會重設此權限，需要再勾選一次。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                Button {
+                    vm.revealCurrentAppInFinder()
+                } label: {
+                    Label("在 Finder 中顯示 App", systemImage: "folder")
+                }
+                .buttonStyle(FluidGlassButtonStyle())
+
+                Button {
+                    vm.openFullDiskAccessSettings()
+                } label: {
+                    Label("重新開啟系統設定", systemImage: "gearshape")
+                }
+                .buttonStyle(FluidGlassButtonStyle())
+
+                Spacer()
+
+                Button("完成") {
+                    vm.refreshFullDiskAccessStatus()
+                    vm.showFDAGuideSheet = false
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(FluidPrimaryButtonStyle())
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
     }
 
     // MARK: - Manual Sheet

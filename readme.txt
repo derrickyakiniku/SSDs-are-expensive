@@ -78,6 +78,12 @@ EXIF/GPS 資訊，盡可能大幅縮小檔案體積，並支援一次性拖入�
    - Skip Slo-Mo (>100fps) & Cinematic Videos
      勾選後跳過 100fps 以上慢動作影片與 iPhone 電影級模式影片
      （移入 untouched/），避免遺失慢動作／景深效果。
+   - 完整磁碟取用權限（選項選單內）
+     macOS 安全機制禁止 App 自動修改此權限。切換開關會自動開啟
+     「系統設定 → 隱私權與安全性 → 完整磁碟取用權限」並彈出步驟引導，
+     可一鍵在 Finder 中顯示 SmartShrink.app 拖入授權；授權後可減少
+     資料夾權限彈窗，並讓 Low Space 模式直接永久刪除垃圾桶原檔。
+     切回 SmartShrink 時狀態會自動更新為「已授權」。
 
 6. 拖曳區 & Choose Files or Folders…
    - 支援直接拖入單個或多個檔案、多個資料夾，或檔案＋資料夾混合。
