@@ -1803,7 +1803,6 @@ class ShrinkViewModel: ObservableObject {
                     let lowerStem = stem.lowercased()
 
                     if stem.contains(".shrunk_tmp_") { return }
-                    if !isConvertHEICMode && Self.isGeneratedOutputStem(stem) { return }
 
                     let dedup = mediaDedupKey(for: cleanURL)
                     guard seenDedupKeys.insert(dedup).inserted else { return }
@@ -1811,6 +1810,8 @@ class ShrinkViewModel: ObservableObject {
                     let kind: MediaKind
                     if isConvertHEICMode {
                         kind = (ext == "heic" || ext == "heif") ? .photo : .untouchedDirect("非 HEIC 檔案")
+                    } else if Self.isGeneratedOutputStem(stem) {
+                        kind = .untouchedDirect("已壓縮過 (_shrunk)")
                     } else {
                         kind = Self.classifyExtension(ext)
                     }

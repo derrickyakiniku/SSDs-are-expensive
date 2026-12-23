@@ -173,8 +173,10 @@ func runAllTests() async {
     try! Data(repeating: 0xCC, count: 50_000).write(to: liveHEIC) // tiny HEIC -> Untouched/Nested/IMG_5000.HEIC
     let liveMOV = subA.appendingPathComponent("IMG_5000.MOV")
     try! Data("movdata".utf8).write(to: liveMOV) // Live Photo .mov -> Untouched/Nested/IMG_5000.MOV
+    let prevShrunkMP4 = subA.appendingPathComponent("old_clip_shrunk.mp4")
+    try! Data("prevshrunk".utf8).write(to: prevShrunkMP4) // Prior _shrunk file -> Untouched/Nested/old_clip_shrunk.mp4
 
-    let totalBefore = 7
+    let totalBefore = 8
     let vm = ShrinkViewModel()
     vm.addURLs([mainA])
     await waitUntilIdle(vm)
@@ -187,12 +189,12 @@ func runAllTests() async {
     // Invariant A: MainA only contains the original copy of the actually compressed file (good.png)
     precondition(remainingOriginals.count == 1 && remainingOriginals[0].lastPathComponent == "good.png",
                  "FAIL 7A: MainA remaining originals mismatch: \(remainingOriginals.map(\.lastPathComponent))")
-    // Invariant B: Exported(1) + Untouched(5) + Error(1) == 7 (100% of original count!)
+    // Invariant B: Exported(1) + Untouched(6) + Error(1) == 8 (100% of original count!)
     precondition(exportedFiles.count == 1, "FAIL 7B: Expected 1 Exported, got \(exportedFiles.count)")
-    precondition(untouchedFiles.count == 5, "FAIL 7B: Expected 5 Untouched (tiny, raw, txt, liveHEIC, liveMOV), got \(untouchedFiles.count): \(untouchedFiles.map(\.lastPathComponent))")
+    precondition(untouchedFiles.count == 6, "FAIL 7B: Expected 6 Untouched (tiny, raw, txt, liveHEIC, liveMOV, prevShrunk), got \(untouchedFiles.count): \(untouchedFiles.map(\.lastPathComponent))")
     precondition(errorFiles.count == 1 && errorFiles[0].lastPathComponent == "corrupt.jpg", "FAIL 7B: Expected 1 Error (corrupt.jpg), got \(errorFiles.map(\.lastPathComponent))")
     precondition(exportedFiles.count + untouchedFiles.count + errorFiles.count == totalBefore, "FAIL 7B: Total count mismatch")
-    print("PASS 7: Real batch invariants A & B verified (1 Exported + 5 Untouched + 1 Error = 7; MainA keeps only good.png)")
+    print("PASS 7: Real batch invariants A & B verified (1 Exported + 6 Untouched + 1 Error = 8; MainA keeps only good.png)")
 
     // 8. Re-dropping MainA keeps good.png in MainA (recognizes fresh output in Exported/)
     vm.clearFinished()
