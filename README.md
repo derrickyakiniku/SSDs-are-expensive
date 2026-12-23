@@ -1,4 +1,6 @@
-# SmartShrink
+# SmartShrink This ai-made app is GUI-only, not Agent Friendly, no CLI support. you cant even "-open a" this shit
+
+SSDs are VERY expensive (written Dec 23, 2026). A 30-second home video from your iPhone or Android does not need to eat 4 GB of storage. Throw everything into SmartShrink and let Apple’s hardware-accelerated Media Engine shrink the f*** out of it. Keep the important memories, the unimportant ones, and even the blurry, shaky, out-of-focus disasters. You were never going to delete them anyway — now they just take up less space.
 
 Offline, native Apple Silicon (`arm64`, macOS 14+) photo and video compression app built in pure Swift / SwiftUI.
 
