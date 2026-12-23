@@ -22,10 +22,6 @@ swiftc -O -parse-as-library \
   -framework CoreGraphics \
   -framework CoreImage \
   -framework UniformTypeIdentifiers \
-  -framework AVFoundation \
-  -framework CoreMedia \
-  -framework CoreVideo \
-  -framework AudioToolbox \
   -o "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}" \
   "${ROOT_DIR}/SmartShrink.swift"
 

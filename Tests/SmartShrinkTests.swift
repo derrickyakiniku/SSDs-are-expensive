@@ -1,133 +1,67 @@
 import Foundation
-import AVFoundation
-import CoreMedia
-import CoreVideo
-import AudioToolbox
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 
-/// Generates a ~0.5s synthetic MP4 using H.264 + AAC (works on headless GitHub Actions macOS VMs without AppleAVE/VideoToolbox).
-func generateSyntheticMP4(at outputURL: URL, includeAudio: Bool, truncateBytes: Int? = nil) async throws {
+func writeShrinkablePNG(at url: URL, width: Int = 1000, height: Int = 800) {
+    var px = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let i = (y * width + x) * 4
+            let n = (x &* 31 ^ y &* 17) & 0x1F
+            px[i] = UInt8(min(255, (x * 220 / width) + n))
+            px[i + 1] = UInt8(min(255, (y * 220 / height) + n))
+            px[i + 2] = UInt8(min(255, ((x + y) * 120 / (width + height)) + n))
+        }
+    }
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(
+        data: &px,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: cs,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    )!
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, ctx.makeImage()!, nil)
+    precondition(CGImageDestinationFinalize(dest), "Failed creating test PNG")
+}
+
+func collectRegularFiles(under dir: URL, skipTopBuckets: Set<String> = []) -> [URL] {
     let fm = FileManager.default
-    try? fm.removeItem(at: outputURL)
-
-    let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-    let width = 160
-    let height = 120
-    let videoSettings: [String: Any] = [
-        AVVideoCodecKey: AVVideoCodecType.h264,
-        AVVideoWidthKey: width,
-        AVVideoHeightKey: height
-    ]
-    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-    videoInput.expectsMediaDataInRealTime = false
-    let pbAttrs: [String: Any] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
-        kCVPixelBufferWidthKey as String: width,
-        kCVPixelBufferHeightKey as String: height
-    ]
-    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: pbAttrs)
-    writer.add(videoInput)
-
-    var audioInput: AVAssetWriterInput? = nil
-    if includeAudio {
-        let audioSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVNumberOfChannelsKey: 1,
-            AVSampleRateKey: 44100,
-            AVEncoderBitRateKey: 64000
-        ]
-        let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        ai.expectsMediaDataInRealTime = false
-        writer.add(ai)
-        audioInput = ai
+    guard fm.fileExists(atPath: dir.path),
+          let en = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey], options: [.skipsHiddenFiles]) else {
+        return []
     }
-
-    guard writer.startWriting() else {
-        throw writer.error ?? NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter failed to start"])
-    }
-    writer.startSession(atSourceTime: .zero)
-
-    // Write 15 frames at 30 fps = 0.5s
-    for i in 0..<15 {
-        while !videoInput.isReadyForMoreMediaData {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        var pb: CVPixelBuffer?
-        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB, pbAttrs as CFDictionary, &pb)
-        precondition(status == kCVReturnSuccess && pb != nil, "Failed creating CVPixelBuffer")
-        CVPixelBufferLockBaseAddress(pb!, [])
-        if let base = CVPixelBufferGetBaseAddress(pb!) {
-            memset(base, Int32(40 + i * 10), CVPixelBufferGetBytesPerRow(pb!) * height)
-        }
-        CVPixelBufferUnlockBaseAddress(pb!, [])
-        let pts = CMTime(value: CMTimeValue(i), timescale: 30)
-        adaptor.append(pb!, withPresentationTime: pts)
-    }
-    videoInput.markAsFinished()
-
-    if let ai = audioInput {
-        let sampleRate = 44100.0
-        let totalFrames = Int(sampleRate * 0.5)
-        let chunkFrames = 1024
-        var asbd = AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
-            mBytesPerPacket: 2,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: 2,
-            mChannelsPerFrame: 1,
-            mBitsPerChannel: 16,
-            mReserved: 0
-        )
-        var fmtDesc: CMAudioFormatDescription?
-        CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &fmtDesc)
-
-        var offset = 0
-        while offset < totalFrames {
-            let count = min(chunkFrames, totalFrames - offset)
-            while !ai.isReadyForMoreMediaData {
-                try await Task.sleep(nanoseconds: 5_000_000)
+    var out: [URL] = []
+    let basePath = dir.standardizedFileURL.path
+    let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+    while let obj = en.nextObject() as? URL {
+        let std = obj.standardizedFileURL
+        if !skipTopBuckets.isEmpty && std.path.hasPrefix(prefix) {
+            let rel = String(std.path.dropFirst(prefix.count))
+            let first = rel.split(separator: "/", maxSplits: 1).first.map(String.init)?.lowercased() ?? ""
+            if skipTopBuckets.contains(first) {
+                if (try? std.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    en.skipDescendants()
+                }
+                continue
             }
-            var blockBuf: CMBlockBuffer?
-            let byteLen = count * 2
-            CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteLen, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: byteLen, flags: 0, blockBufferOut: &blockBuf)
-            CMBlockBufferFillDataBytes(with: 0, blockBuffer: blockBuf!, offsetIntoDestination: 0, dataLength: byteLen)
-
-            var sampleBuf: CMSampleBuffer?
-            var timing = CMSampleTimingInfo(
-                duration: CMTime(value: 1, timescale: Int32(sampleRate)),
-                presentationTimeStamp: CMTime(value: CMTimeValue(offset), timescale: Int32(sampleRate)),
-                decodeTimeStamp: .invalid
-            )
-            CMSampleBufferCreate(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: blockBuf,
-                dataReady: true,
-                makeDataReadyCallback: nil,
-                refcon: nil,
-                formatDescription: fmtDesc,
-                sampleCount: count,
-                sampleTimingEntryCount: 1,
-                sampleTimingArray: &timing,
-                sampleSizeEntryCount: 0,
-                sampleSizeArray: nil,
-                sampleBufferOut: &sampleBuf
-            )
-            if let sb = sampleBuf {
-                ai.append(sb)
-            }
-            offset += count
         }
-        ai.markAsFinished()
+        if (try? std.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+            out.append(std)
+        }
     }
+    return out
+}
 
-    await writer.finishWriting()
-    guard writer.status == .completed else {
-        throw writer.error ?? NSError(domain: "Test", code: 2, userInfo: [NSLocalizedDescriptionKey: "AVAssetWriter did not complete"])
-    }
-
-    if let keep = truncateBytes, let data = try? Data(contentsOf: outputURL), data.count > keep {
-        try data.prefix(keep).write(to: outputURL)
+@MainActor
+func waitUntilIdle(_ vm: ShrinkViewModel, timeoutSec: Double = 15.0) async {
+    let deadline = Date().addingTimeInterval(timeoutSec)
+    while (vm.isScanningFolders || vm.isProcessing || vm.isStopping) && Date() < deadline {
+        try? await Task.sleep(nanoseconds: 50_000_000)
     }
 }
 
@@ -139,12 +73,19 @@ func runAllTests() async {
     try! fm.createDirectory(at: sub, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
 
-    // 1. RAW files are completely ignored
+    // 1. Extension classification: photos, videos, RAW -> Untouched, unknown -> Untouched
     for ext in ["arw", "dng", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef", "srw"] {
-        precondition(ShrinkViewModel.classifyExtension(ext) == nil, "FAIL 1: RAW extension \(ext) should be ignored")
+        if case .untouchedDirect(let reason) = ShrinkViewModel.classifyExtension(ext) {
+            precondition(reason.contains("RAW"), "FAIL 1: RAW ext \(ext) wrong reason: \(reason)")
+        } else {
+            preconditionFailure("FAIL 1: RAW ext \(ext) should route to Untouched")
+        }
     }
-    precondition(ShrinkViewModel.classifyExtension("jpg") != nil && ShrinkViewModel.classifyExtension("mp4") != nil, "FAIL 1: standard formats missing")
-    print("PASS 1: RAW extensions completely ignored; standard formats intact")
+    precondition(ShrinkViewModel.classifyExtension("jpg") == .photo && ShrinkViewModel.classifyExtension("mp4") == .video, "FAIL 1: standard formats missing")
+    if case .untouchedDirect = ShrinkViewModel.classifyExtension("txt") {} else {
+        preconditionFailure("FAIL 1: .txt should route to Untouched")
+    }
+    print("PASS 1: Extension classification (photo, video, RAW->Untouched, non-media->Untouched)")
 
     // 2. Concurrent same-name collision in FolderRouter (zero overwrites)
     var srcFiles: [URL] = []
@@ -158,30 +99,23 @@ func runAllTests() async {
     let movedPaths = await withTaskGroup(of: String?.self, returning: Set<String>.self) { group in
         for f in srcFiles {
             group.addTask {
-                FolderRouter.moveIntoBucket(fileURL: f, bucket: "untouched", rootFolderURL: root, customOutputDir: root)?.path
+                FolderRouter.moveIntoBucket(fileURL: f, bucket: "Untouched", rootFolderURL: nil)?.path
             }
         }
         var out = Set<String>()
-        for await p in group {
-            if let p { out.insert(p) }
-        }
+        for await p in group { if let p { out.insert(p) } }
         return out
     }
     precondition(movedPaths.count == 8, "FAIL 2: Expected 8 distinct destination paths, got \(movedPaths.count)")
     print("PASS 2: Concurrent same-name moves produced 8 distinct paths (0 overwrites)")
 
-    // 3. Live Photo bucket excluded from scanning & routed to livephoto/ without trashing
-    let lpCheck = ShrinkViewModel.isInsideReservedBucket(root.appendingPathComponent("livephoto/Day1/a.mov"), root: root)
-    let utCheck = ShrinkViewModel.isInsideReservedBucket(root.appendingPathComponent("untouched/a.jpg"), root: root)
-    let erCheck = ShrinkViewModel.isInsideReservedBucket(root.appendingPathComponent("error/b.jpg"), root: root)
-    let rvCheck = ShrinkViewModel.isInsideReservedBucket(root.appendingPathComponent("REVIEWED/c.jpg"), root: root)
-    precondition(lpCheck && utCheck && erCheck && rvCheck, "FAIL 3: reserved buckets")
-    let lpMov = sub.appendingPathComponent("IMG_1000.MOV")
-    try! Data("motion".utf8).write(to: lpMov)
-    let lpDest = FolderRouter.moveIntoBucket(fileURL: lpMov, bucket: "livephoto", rootFolderURL: root, customOutputDir: nil)
-    let expectedLP = root.appendingPathComponent("livephoto/Day1/Sub/IMG_1000.MOV").standardizedFileURL.path
-    precondition(lpDest?.standardizedFileURL.path == expectedLP, "FAIL 3: Live Photo dest mismatch")
-    print("PASS 3: Live Photo routed to livephoto/ preserving relative structure & excluded from re-scan")
+    // 3. Reserved buckets excluded from scanning (Exported / Untouched / Error)
+    for b in ["Exported", "Untouched", "Error", "untouched", "error", "livephoto", "REVIEWED"] {
+        precondition(ShrinkViewModel.isInsideReservedBucket(root.appendingPathComponent("\(b)/Day1/a.jpg"), root: root), "FAIL 3: \(b) not excluded")
+    }
+    let expDir = FolderRouter.exportedDir(for: sub.appendingPathComponent("a.jpg"), rootFolderURL: root)
+    precondition(expDir.standardizedFileURL.path == root.appendingPathComponent("Exported/Day1/Sub").standardizedFileURL.path, "FAIL 3: exportedDir mismatch")
+    print("PASS 3: Reserved buckets excluded & Exported/<relpath> verified")
 
     // 4. Symlink skipped via lstat (no false positives under /tmp)
     let realFile = sub.appendingPathComponent("real.jpg")
@@ -190,9 +124,7 @@ func runAllTests() async {
     try! fm.createSymbolicLink(at: symFile, withDestinationURL: realFile)
     precondition(!isSymlinkOrUnderSymlink(realFile, root: root), "FAIL 4: normal file under /tmp falsely flagged as symlink")
     precondition(isSymlinkOrUnderSymlink(symFile, root: root), "FAIL 4: real symlink not detected")
-    let keyReal = mediaDedupKey(for: realFile)
-    let keySym = mediaDedupKey(for: symFile)
-    precondition(keyReal == keySym, "FAIL 4: dedup key mismatch between real file and symlink alias")
+    precondition(mediaDedupKey(for: realFile) == mediaDedupKey(for: symFile), "FAIL 4: dedup key mismatch")
     print("PASS 4: Symlinks detected via lstat (no /tmp false positive) & dedup keys match")
 
     // 5. Old _shrunk freshness: xattr match/mismatch + legacy mtime >= orig - 2s
@@ -201,16 +133,13 @@ func runAllTests() async {
     try! Data("0123456789".utf8).write(to: origF)
     try! Data("01234".utf8).write(to: outF)
     preserveFileTimestamps(from: origF, to: outF)
-    // Legacy output without xattr & equal mtime MUST be treated as fresh
     precondition(SourceInfoXattr.isOutputFresh(outputURL: outF, forSource: origF, origBytes: 10), "FAIL 5: legacy equal-mtime output treated as stale")
-    // Write xattr matching origBytes=10
     _ = SourceInfoXattr.write(origURL: origF, origBytes: 10, to: outF)
     precondition(SourceInfoXattr.isOutputFresh(outputURL: outF, forSource: origF, origBytes: 10), "FAIL 5: matching xattr treated as stale")
-    // Changed source size must trigger re-process
     precondition(!SourceInfoXattr.isOutputFresh(outputURL: outF, forSource: origF, origBytes: 99), "FAIL 5: changed source size not detected")
     print("PASS 5: Old _shrunk xattr & legacy equal-mtime freshness verified")
 
-    // 6. Pause flag + fixed slot cleanup leaves unregistered `.shrunk_tmp_` untouched
+    // 6. Fixed slot cleanup leaves unregistered `.shrunk_tmp_` untouched
     let regTmp = sub.appendingPathComponent(".jobA.shrunk_tmp_111111.heic")
     let foreignTmp = sub.appendingPathComponent(".other.shrunk_tmp_999999.heic")
     try! Data("reg".utf8).write(to: regTmp)
@@ -225,91 +154,142 @@ func runAllTests() async {
     ActiveProcessTracker.shared.resetCancel()
     print("PASS 6: Fixed slot journal cleans only exact registered temp & stopForPause sets cancel")
 
-    // 7 & 8. Queue behavior: dynamic addURLs, dedup, clearFinished preserves paused queue, discardPausedQueue clears it (no HandBrake download!)
-    let vm = ShrinkViewModel()
-    let qPhoto = sub.appendingPathComponent("q_test.jpg")
-    try! Data(repeating: 0xAA, count: 1000).write(to: qPhoto)
-    vm.addURLs([qPhoto, qPhoto]) // duplicate drop should dedup
-    try? await Task.sleep(nanoseconds: 350_000_000)
-    // After scan/run completes, test clearFinished cleanly
-    vm.clearFinished()
-    precondition(vm.totalJobsCount == 0 || vm.isPaused, "FAIL 8: clearFinished state invalid")
-    print("PASS 7/8: Dynamic queue dedup & clearFinished/discardPausedQueue verified")
+    // 7. Real end-to-end batch invariants A & B + re-drop idempotency + Undo
+    let mainA = root.appendingPathComponent("MainA", isDirectory: true)
+    let subA = mainA.appendingPathComponent("Nested", isDirectory: true)
+    try! fm.createDirectory(at: subA, withIntermediateDirectories: true)
 
-    // 9. MoveHistoryStore Undo: non-overwriting, single-use per batch
+    let shrinkablePNG = subA.appendingPathComponent("good.png")
+    writeShrinkablePNG(at: shrinkablePNG) // -> Exported/Nested/good_shrunk.heic (original stays in MainA/Nested/)
+    let tinyJPG = subA.appendingPathComponent("tiny.jpg")
+    try! Data(repeating: 0xAA, count: 10_000).write(to: tinyJPG) // <120KB -> Untouched/Nested/tiny.jpg
+    let corruptJPG = subA.appendingPathComponent("corrupt.jpg")
+    try! Data(repeating: 0xBB, count: 200_000).write(to: corruptJPG) // >=120KB invalid -> Error/Nested/corrupt.jpg
+    let rawARW = subA.appendingPathComponent("shot.arw")
+    try! Data("rawdata".utf8).write(to: rawARW) // RAW -> Untouched/Nested/shot.arw
+    let noteTXT = subA.appendingPathComponent("notes.txt")
+    try! Data("hello".utf8).write(to: noteTXT) // Non-media -> Untouched/Nested/notes.txt
+    let liveHEIC = subA.appendingPathComponent("IMG_5000.HEIC")
+    try! Data(repeating: 0xCC, count: 50_000).write(to: liveHEIC) // tiny HEIC -> Untouched/Nested/IMG_5000.HEIC
+    let liveMOV = subA.appendingPathComponent("IMG_5000.MOV")
+    try! Data("movdata".utf8).write(to: liveMOV) // Live Photo .mov -> Untouched/Nested/IMG_5000.MOV
+
+    let totalBefore = 7
+    let vm = ShrinkViewModel()
+    vm.addURLs([mainA])
+    await waitUntilIdle(vm)
+
+    let remainingOriginals = collectRegularFiles(under: mainA, skipTopBuckets: ["exported", "untouched", "error"])
+    let exportedFiles = collectRegularFiles(under: mainA.appendingPathComponent("Exported"))
+    let untouchedFiles = collectRegularFiles(under: mainA.appendingPathComponent("Untouched"))
+    let errorFiles = collectRegularFiles(under: mainA.appendingPathComponent("Error"))
+
+    // Invariant A: MainA only contains the original copy of the actually compressed file (good.png)
+    precondition(remainingOriginals.count == 1 && remainingOriginals[0].lastPathComponent == "good.png",
+                 "FAIL 7A: MainA remaining originals mismatch: \(remainingOriginals.map(\.lastPathComponent))")
+    // Invariant B: Exported(1) + Untouched(5) + Error(1) == 7 (100% of original count!)
+    precondition(exportedFiles.count == 1, "FAIL 7B: Expected 1 Exported, got \(exportedFiles.count)")
+    precondition(untouchedFiles.count == 5, "FAIL 7B: Expected 5 Untouched (tiny, raw, txt, liveHEIC, liveMOV), got \(untouchedFiles.count): \(untouchedFiles.map(\.lastPathComponent))")
+    precondition(errorFiles.count == 1 && errorFiles[0].lastPathComponent == "corrupt.jpg", "FAIL 7B: Expected 1 Error (corrupt.jpg), got \(errorFiles.map(\.lastPathComponent))")
+    precondition(exportedFiles.count + untouchedFiles.count + errorFiles.count == totalBefore, "FAIL 7B: Total count mismatch")
+    print("PASS 7: Real batch invariants A & B verified (1 Exported + 5 Untouched + 1 Error = 7; MainA keeps only good.png)")
+
+    // 8. Re-dropping MainA keeps good.png in MainA (recognizes fresh output in Exported/)
+    vm.clearFinished()
+    vm.addURLs([mainA])
+    await waitUntilIdle(vm)
+    let remAfterRedrop = collectRegularFiles(under: mainA, skipTopBuckets: ["exported", "untouched", "error"])
+    precondition(remAfterRedrop.count == 1 && remAfterRedrop[0].lastPathComponent == "good.png",
+                 "FAIL 8: Re-dropping MainA moved already-exported original!")
+    precondition(collectRegularFiles(under: mainA.appendingPathComponent("Exported")).count == 1,
+                 "FAIL 8: Re-dropping MainA duplicated Exported output!")
+    print("PASS 8: Re-drop recognizes fresh Exported/ output & keeps original in Main folder")
+
+    // 9. Multi-folder drop isolation (MainB + MainC dropped together stay 100% separate)
+    let mainB = root.appendingPathComponent("MainB", isDirectory: true)
+    let mainC = root.appendingPathComponent("MainC", isDirectory: true)
+    try! fm.createDirectory(at: mainB.appendingPathComponent("Trip"), withIntermediateDirectories: true)
+    try! fm.createDirectory(at: mainC.appendingPathComponent("Trip"), withIntermediateDirectories: true)
+    writeShrinkablePNG(at: mainB.appendingPathComponent("Trip/same.png"))
+    try! Data("b_raw".utf8).write(to: mainB.appendingPathComponent("Trip/same.arw"))
+    writeShrinkablePNG(at: mainC.appendingPathComponent("Trip/same.png"))
+    try! Data("c_txt".utf8).write(to: mainC.appendingPathComponent("Trip/info.txt"))
+
+    vm.clearFinished()
+    vm.addURLs([mainB, mainC])
+    await waitUntilIdle(vm)
+    precondition(fm.fileExists(atPath: mainB.appendingPathComponent("Exported/Trip/same_shrunk.heic").path), "FAIL 9: MainB Exported missing")
+    precondition(fm.fileExists(atPath: mainB.appendingPathComponent("Untouched/Trip/same.arw").path), "FAIL 9: MainB Untouched missing")
+    precondition(fm.fileExists(atPath: mainC.appendingPathComponent("Exported/Trip/same_shrunk.heic").path), "FAIL 9: MainC Exported missing")
+    precondition(fm.fileExists(atPath: mainC.appendingPathComponent("Untouched/Trip/info.txt").path), "FAIL 9: MainC Untouched missing")
+    print("PASS 9: Multi-folder drops preserve completely isolated Exported/Untouched/Error trees")
+
+    // 10. MoveHistoryStore Undo: non-overwriting, single-use per batch
     let store = MoveHistoryStore()
     let undoOrig = sub.appendingPathComponent("undo_test.jpg")
     try! Data("orig_content".utf8).write(to: undoOrig)
-    let undoDest = FolderRouter.moveIntoBucket(fileURL: undoOrig, bucket: "untouched", rootFolderURL: root, customOutputDir: nil)!
-    store.record(batchID: 1, origURL: undoOrig, destURL: undoDest, bucket: "untouched")
-    precondition(store.hasUndoableBatch, "FAIL 9: should have undoable batch")
+    let undoDest = FolderRouter.moveIntoBucket(fileURL: undoOrig, bucket: "Untouched", rootFolderURL: root)!
+    store.record(batchID: 1, origURL: undoOrig, destURL: undoDest, bucket: "Untouched")
+    precondition(store.hasUndoableBatch, "FAIL 10: should have undoable batch")
     let u1 = store.undoLatestBatch()!
-    precondition(u1.restoredCount == 1 && fm.fileExists(atPath: undoOrig.path), "FAIL 9: undo failed to restore")
-    precondition(!store.hasUndoableBatch && store.undoLatestBatch() == nil, "FAIL 9: double undo should be blocked")
-    // Conflict test: never overwrite existing file at original path
+    precondition(u1.restoredCount == 1 && fm.fileExists(atPath: undoOrig.path), "FAIL 10: undo failed to restore")
+    precondition(!store.hasUndoableBatch && store.undoLatestBatch() == nil, "FAIL 10: double undo should be blocked")
     let cOrig = sub.appendingPathComponent("conflict.jpg")
     try! Data("old".utf8).write(to: cOrig)
-    let cDest = FolderRouter.moveIntoBucket(fileURL: cOrig, bucket: "error", rootFolderURL: root, customOutputDir: nil)!
+    let cDest = FolderRouter.moveIntoBucket(fileURL: cOrig, bucket: "Error", rootFolderURL: root)!
     try! Data("new_do_not_overwrite".utf8).write(to: cOrig)
-    store.record(batchID: 2, origURL: cOrig, destURL: cDest, bucket: "error")
+    store.record(batchID: 2, origURL: cOrig, destURL: cDest, bucket: "Error")
     let u2 = store.undoLatestBatch()!
-    precondition(u2.skippedConflicts == 1 && (try! Data(contentsOf: cOrig)) == Data("new_do_not_overwrite".utf8), "FAIL 9: undo overwrote existing file!")
-    print("PASS 9: MoveHistoryStore Undo restores cleanly, blocks double-undo & never overwrites")
+    precondition(u2.skippedConflicts == 1 && (try! Data(contentsOf: cOrig)) == Data("new_do_not_overwrite".utf8), "FAIL 10: undo overwrote existing file!")
+    print("PASS 10: MoveHistoryStore Undo restores cleanly, blocks double-undo & never overwrites")
 
-    // 10. HandBrakeCLI signature verification rejects fake / ad-hoc script
+    // 11. HandBrakeCLI signature verification rejects fake / ad-hoc script
     let fakeHB = root.appendingPathComponent("FakeHandBrakeCLI")
     try! Data("#!/bin/sh\necho PWNED\n".utf8).write(to: fakeHB)
     try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeHB.path)
-    precondition(!ShrinkViewModel.isOfficialHandBrakeBinary(at: fakeHB.path), "FAIL 10: fake script accepted as official HandBrakeCLI!")
-    print("PASS 10: Unverified/fake HandBrakeCLI rejected")
+    precondition(!ShrinkViewModel.isOfficialHandBrakeBinary(at: fakeHB.path), "FAIL 11: fake script accepted as official HandBrakeCLI!")
+    print("PASS 11: Unverified/fake HandBrakeCLI rejected")
 
-    // 11. AVFoundation full decode + audio verification using H.264 + AAC synthetic clips (CI-safe!)
-    let goodVid = root.appendingPathComponent("good_va.mp4")
-    let noAudVid = root.appendingPathComponent("no_audio.mp4")
-    let truncVid = root.appendingPathComponent("truncated.mp4")
-    do {
-        try await generateSyntheticMP4(at: goodVid, includeAudio: true)
-        try await generateSyntheticMP4(at: noAudVid, includeAudio: false)
-        try await generateSyntheticMP4(at: truncVid, includeAudio: true, truncateBytes: 512)
-
-        let goodErr = await ShrinkViewModel.verifyVideoFullDecodeAVFoundation(url: goodVid, expectAudioTrackCount: 1, expectedDuration: 0.5, isCancelled: { false })
-        precondition(goodErr == nil, "FAIL 11a: valid synthetic video+audio failed: \(goodErr ?? "")")
-
-        let noAudErr = await ShrinkViewModel.verifyVideoFullDecodeAVFoundation(url: noAudVid, expectAudioTrackCount: 1, expectedDuration: 0.5, isCancelled: { false })
-        precondition(noAudErr != nil, "FAIL 11b: missing audio track should fail verification")
-
-        let truncErr = await ShrinkViewModel.verifyVideoFullDecodeAVFoundation(url: truncVid, expectAudioTrackCount: 1, expectedDuration: 0.5, isCancelled: { false })
-        precondition(truncErr != nil, "FAIL 11c: truncated video should fail verification")
-
-        let cancelErr = await ShrinkViewModel.verifyVideoFullDecodeAVFoundation(url: goodVid, expectAudioTrackCount: 1, expectedDuration: 0.5, isCancelled: { true })
-        precondition(cancelErr == "Cancelled", "FAIL 11d: cancellation did not stop AVAssetReader promptly")
-        print("PASS 11: AVFoundation full decode (valid, missing audio, truncated, cancelled) passed")
-    } catch {
-        preconditionFailure("FAIL 11: synthetic AVAssetWriter setup error: \(error)")
-    }
-
-    // 12. Low disk space alerts once per pause event & distinguishes trashedCount > 0
-    vm.triggerLowDiskSpacePause(isLowSpaceActive: false)
-    let firstTitle = vm.lowDiskAlertTitle
-    precondition(vm.showLowDiskAlert && !firstTitle.contains("清空垃圾桶"), "FAIL 12a: normal low disk alert should not mention Trash")
+    // 12. Low disk space alerts once per pause event (no Trash mention)
+    vm.triggerLowDiskSpacePause()
+    precondition(vm.showLowDiskAlert && !vm.lowDiskAlertTitle.contains("垃圾桶"), "FAIL 12a: low disk alert invalid")
     vm.showLowDiskAlert = false
-    vm.triggerLowDiskSpacePause(isLowSpaceActive: false)
+    vm.triggerLowDiskSpacePause()
     precondition(!vm.showLowDiskAlert, "FAIL 12b: duplicate low disk alert fired in same pause")
     print("PASS 12: Low disk space alerts once per pause event")
 
-    // 13. Cumulative Trash reminder fires ONLY at #3 and #10 (never #13)
-    var firedAt: [Int] = []
-    for n in 1...13 {
-        vm.showEmptyTrashReminder = false
-        vm.recordLowSpaceDeletionResult(.trashed)
-        if vm.showEmptyTrashReminder {
-            firedAt.append(n)
-        }
+    // 13. Two parallel video slots: stopForPause terminates BOTH processes; cancelAll also removes both temp files
+    func spawnSleeper() -> Process {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = ["30"]
+        try! p.run()
+        return p
     }
-    precondition(firedAt == [3, 10], "FAIL 13: expected reminders at [3, 10], got \(firedAt)")
-    print("PASS 13: Cumulative Trash reminders fired strictly at #3 and #10 (not #13)")
+    ActiveProcessTracker.shared.resetCancel()
+    let pA = spawnSleeper(), pB = spawnSleeper()
+    let tA = sub.appendingPathComponent(".a.shrunk_tmp_AAAAAA.mp4")
+    let tB = sub.appendingPathComponent(".b.shrunk_tmp_BBBBBB.mp4")
+    try! Data("a".utf8).write(to: tA)
+    try! Data("b".utf8).write(to: tB)
+    ActiveProcessTracker.shared.registerVideoProcess(pA, tempFile: tA, slot: "video_0")
+    ActiveProcessTracker.shared.registerVideoProcess(pB, tempFile: tB, slot: "video_1")
+    ActiveProcessTracker.shared.stopForPause()
+    let killDeadline = Date().addingTimeInterval(5)
+    while (pA.isRunning || pB.isRunning) && Date() < killDeadline { usleep(50_000) }
+    precondition(!pA.isRunning && !pB.isRunning, "FAIL 13a: stopForPause did not terminate both video processes")
 
-    print("ALL 13 MINIMAL AUTOMATED TESTS PASSED!")
+    ActiveProcessTracker.shared.resetCancel()
+    let pC = spawnSleeper(), pD = spawnSleeper()
+    ActiveProcessTracker.shared.registerVideoProcess(pC, tempFile: tA, slot: "video_0")
+    ActiveProcessTracker.shared.registerVideoProcess(pD, tempFile: tB, slot: "video_1")
+    ActiveProcessTracker.shared.cancelAll(waitForBackground: true)
+    precondition(!pC.isRunning && !pD.isRunning, "FAIL 13b: cancelAll did not terminate both video processes")
+    precondition(!fm.fileExists(atPath: tA.path) && !fm.fileExists(atPath: tB.path), "FAIL 13b: parallel video temp files not cleaned")
+    ActiveProcessTracker.shared.resetCancel()
+    print("PASS 13: Parallel video slots — pause/cancel stop both HandBrake processes & clean both temp files")
+
+    print("ALL 13 AUTOMATED TESTS PASSED!")
     exit(0)
 }
 
