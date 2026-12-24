@@ -15,15 +15,15 @@ enum MediaKind: Sendable, Equatable {
 }
 
 enum VideoEncodeMode: String, CaseIterable, Identifiable {
-    case hardware = "Video: Hardware x265 (快・日常推薦)"
-    case software = "Video: CPU x265 (慢・體積更小)"
+    case hardware = "影片：硬體 x265（快・推薦）"
+    case software = "影片：CPU x265（慢・較小）"
     var id: String { rawValue }
 }
 
 enum PhotoOutputFormat: String, CaseIterable, Identifiable {
-    case heic = "Photo: HEIC (Best)"
-    case jpeg = "Photo: JPEG (Compact)"
-    case heicToJpeg = "HEIC → JPG (Convert)"
+    case heic = "照片：HEIC（推薦）"
+    case jpeg = "照片：JPEG（通用）"
+    case heicToJpeg = "HEIC → JPG（轉檔）"
     var id: String { rawValue }
     var fileExtension: String { self == .heic ? "heic" : "jpg" }
     var uti: CFString { (self == .heic ? "public.heic" : "public.jpeg") as CFString }
@@ -2912,142 +2912,122 @@ class ShrinkViewModel: ObservableObject {
     }
 }
 
-// MARK: - Apple Fluid Design Components & Styles
+// MARK: - Studio Darkroom Theme Tokens (AA-Verified Light / Dark / Increase Contrast)
 
-struct FluidPrimaryButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovering = false
+private enum StudioPalette {
+    static func canvas(_ scheme: ColorScheme, highContrast: Bool) -> Color {
+        if highContrast { return Color(nsColor: .windowBackgroundColor) }
+        return scheme == .dark
+            ? Color(red: 0.094, green: 0.098, blue: 0.106) // #18191B
+            : Color(red: 0.965, green: 0.965, blue: 0.957) // #F6F6F4
+    }
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 19)
-            .padding(.vertical, 10)
-            .background(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.08, green: 0.72, blue: 0.65),
-                        Color(red: 0.10, green: 0.54, blue: 0.90)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .brightness(isHovering ? 0.05 : 0)
-            )
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
-            )
-            .shadow(color: Color(red: 0.08, green: 0.60, blue: 0.78).opacity(isHovering ? 0.35 : 0.22), radius: isHovering ? 10 : 6, y: 3)
-            .opacity(isEnabled ? 1.0 : 0.45)
-            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.96 : 1.0))
-            .animation(reduceMotion ? .easeOut(duration: 0.12) : .easeOut(duration: 0.10), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.15), value: isHovering)
-            .onHover { isHovering = $0 }
+    static func surface(_ scheme: ColorScheme, highContrast: Bool) -> Color {
+        if highContrast { return Color(nsColor: .controlBackgroundColor) }
+        return scheme == .dark
+            ? Color(red: 0.129, green: 0.137, blue: 0.149) // #212326
+            : Color.white                                   // #FFFFFF
+    }
+
+    /// Deep sea teal: >= 5.1:1 on white, >= 10.6:1 on #212326
+    static func accent(_ scheme: ColorScheme, highContrast: Bool) -> Color {
+        if highContrast {
+            return scheme == .dark
+                ? Color(red: 0.33, green: 0.92, blue: 0.84)
+                : Color(red: 0.02, green: 0.36, blue: 0.31)
+        }
+        return scheme == .dark
+            ? Color(red: 0.176, green: 0.831, blue: 0.749) // #2DD4BF
+            : Color(red: 0.043, green: 0.478, blue: 0.424) // #0B7A6C
+    }
+
+    /// Amber signal for Untouched: >= 5.2:1 on white, >= 8.3:1 on #212326
+    static func amber(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.961, green: 0.620, blue: 0.043) // #F59E0B
+            : Color(red: 0.604, green: 0.357, blue: 0.000) // #9A5B00
+    }
+
+    /// Red signal for Error: >= 5.6:1 on white, >= 6.8:1 on #212326
+    static func red(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.973, green: 0.443, blue: 0.443) // #F87171
+            : Color(red: 0.776, green: 0.157, blue: 0.157) // #C62828
+    }
+
+    static func border(_ scheme: ColorScheme, highContrast: Bool) -> Color {
+        if highContrast { return Color.primary.opacity(0.45) }
+        return scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09)
     }
 }
 
-struct FluidGlassButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isEnabled) private var isEnabled
-    @State private var isHovering = false
+// MARK: - Completed Savings Badge (Unmistakably Done — Never Looks Like a Progress Bar)
 
-    var prominentTint: Color? = nil
+private struct CompletedSavingsBadge: View {
+    let origBytes: Int64
+    let newBytes: Int64
+    let accent: Color
+    let colorScheme: ColorScheme
 
-    func makeBody(configuration: Configuration) -> some View {
-        let baseFill: Color = {
-            if let tint = prominentTint {
-                return tint.opacity(isHovering ? 0.22 : 0.14)
-            }
-            if reduceTransparency {
-                return Color(nsColor: .controlBackgroundColor)
-            }
-            return colorScheme == .dark
-                ? Color.white.opacity(isHovering ? 0.14 : 0.08)
-                : Color.black.opacity(isHovering ? 0.08 : 0.045)
-        }()
-
-        let borderColor: Color = {
-            if let tint = prominentTint {
-                return tint.opacity(0.35)
-            }
-            return colorScheme == .dark
-                ? Color.white.opacity(isHovering ? 0.22 : 0.12)
-                : Color.black.opacity(isHovering ? 0.14 : 0.08)
-        }()
-
-        return configuration.label
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(prominentTint ?? .primary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7.5)
-            .background(baseFill, in: Capsule())
-            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.75))
-            .opacity(isEnabled ? 1.0 : 0.45)
-            .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.96 : 1.0))
-            .animation(reduceMotion ? .easeOut(duration: 0.10) : .easeOut(duration: 0.09), value: configuration.isPressed)
-            .animation(.easeOut(duration: 0.14), value: isHovering)
-            .onHover { isHovering = $0 }
+    private var savedPercentText: String {
+        guard origBytes > 0, newBytes > 0 else { return "" }
+        let pct = Double(origBytes - newBytes) / Double(origBytes) * 100.0
+        if pct < 0 {
+            return String(format: "+%.0f%%", -pct)
+        }
+        return String(format: "-%.0f%%", pct)
     }
-}
-
-struct FluidProgressBar: View {
-    let value: Double
-    var tintColors: [Color] = [
-        Color(red: 0.10, green: 0.76, blue: 0.66),
-        Color(red: 0.14, green: 0.56, blue: 0.94)
-    ]
-    var height: CGFloat = 6
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.08))
-                Capsule()
-                    .fill(LinearGradient(colors: tintColors, startPoint: .leading, endPoint: .trailing))
-                    .frame(width: max(height, geo.size.width * CGFloat(min(1.0, max(0.0, value)))))
-                    .animation(.spring(response: 0.35, dampingFraction: 1.0), value: value)
+        HStack(spacing: 8) {
+            Text("\(formatBytes(origBytes)) → \(formatBytes(newBytes))")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                Text(savedPercentText.isEmpty ? "已完成" : "已完成 \(savedPercentText)")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
             }
+            .foregroundStyle(accent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3.5)
+            .background(accent.opacity(colorScheme == .dark ? 0.18 : 0.11), in: Capsule())
         }
-        .frame(height: height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("已完成，原始 \(formatBytes(origBytes))，壓縮後 \(formatBytes(newBytes))，\(savedPercentText)")
     }
 }
 
-struct JobRowCard: View {
+// MARK: - Queue Row (Opaque Content Layer, Accessible Targets, Compression Gauge)
+
+private struct StudioJobRow: View {
     let job: MediaJob
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isHovering = false
+
+    private var highContrast: Bool { contrast == .increased }
+    private var accent: Color { StudioPalette.accent(colorScheme, highContrast: highContrast) }
 
     private var statusColor: Color {
         switch job.state {
-        case .done: return Color(red: 0.12, green: 0.72, blue: 0.45)
-        case .skipped: return Color(red: 0.90, green: 0.56, blue: 0.12)
-        case .error: return Color(red: 0.90, green: 0.28, blue: 0.26)
-        case .running: return Color(red: 0.14, green: 0.56, blue: 0.94)
+        case .done: return accent
+        case .skipped: return StudioPalette.amber(colorScheme)
+        case .error: return StudioPalette.red(colorScheme)
+        case .running: return Color.accentColor
         case .queued: return .secondary
-        }
-    }
-
-    private var mediaBadgeColor: Color {
-        switch job.kind {
-        case .photo: return Color(red: 0.14, green: 0.58, blue: 0.92)
-        case .video: return Color(red: 0.52, green: 0.38, blue: 0.92)
-        case .untouchedDirect: return Color(red: 0.90, green: 0.56, blue: 0.12)
         }
     }
 
     private var mediaIconName: String {
         switch job.kind {
-        case .photo: return "photo.fill"
-        case .video: return "film.fill"
-        case .untouchedDirect: return "doc.fill"
+        case .photo: return "photo"
+        case .video: return "film"
+        case .untouchedDirect: return "doc"
         }
     }
 
@@ -3056,141 +3036,141 @@ struct JobRowCard: View {
         return job.movedToURL
     }
 
+    private var localizedStatus: String {
+        switch job.status {
+        case "Queued": return "排隊中"
+        case "Shrinking…": return "壓縮中…"
+        case "Scanning video…": return "掃描影片中…"
+        case "Verifying…": return "驗證中…"
+        case "Done → Exported/": return "已完成 → Exported/"
+        default: return job.status
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                // Media Type Icon Badge
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(mediaBadgeColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: mediaIconName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(mediaBadgeColor)
-                }
+                Image(systemName: mediaIconName)
+                    .font(.body)
+                    .foregroundStyle(job.state == .error ? StudioPalette.red(colorScheme) : .secondary)
+                    .frame(width: 22, alignment: .center)
+                    .accessibilityHidden(true)
 
-                // Filename & Folder Breadcrumb
                 VStack(alignment: .leading, spacing: 2) {
                     Text(job.inputURL.lastPathComponent)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    HStack(spacing: 5) {
-                        Text(job.outputURL != nil && job.state == .done
-                             ? "\(job.inputURL.deletingLastPathComponent().lastPathComponent) → \(job.outputURL!.lastPathComponent)"
-                             : job.inputURL.deletingLastPathComponent().lastPathComponent)
-                            .font(.system(size: 11))
+                    HStack(spacing: 6) {
+                        Text(job.inputURL.deletingLastPathComponent().lastPathComponent)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
 
                         if !job.chosenPreset.isEmpty {
                             Text("·")
-                                .font(.system(size: 11))
+                                .font(.caption)
                                 .foregroundStyle(.tertiary)
                             Text(job.chosenPreset)
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                        } else if job.detectedSummary != "Queued" && !job.detectedSummary.isEmpty {
+                            Text("·")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                            Text(job.detectedSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: 12)
 
-                // Right-side Metrics, Reveal & Status Capsule
-                VStack(alignment: .trailing, spacing: 3) {
-                    HStack(spacing: 6) {
-                        if let target = revealURL {
-                            Button {
-                                NSWorkspace.shared.activateFileViewerSelecting([target])
-                            } label: {
-                                Image(systemName: "magnifyingglass.circle.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("在 Finder 中顯示")
-                            .opacity(isHovering ? 1.0 : 0.65)
+                // Right metrics: Clear Done checkmark pill for completed items, linear progress ONLY while running
+                HStack(spacing: 8) {
+                    if job.state == .done && job.origBytes > 0 && job.newBytes > 0 {
+                        CompletedSavingsBadge(origBytes: job.origBytes, newBytes: job.newBytes, accent: accent, colorScheme: colorScheme)
+                    } else if job.state == .running && job.isVideo && job.progress > 0 && job.progress < 1 {
+                        HStack(spacing: 6) {
+                            ProgressView(value: job.progress)
+                                .progressViewStyle(.linear)
+                                .tint(accent)
+                                .frame(width: 80)
+                            Text(String(format: "%.0f%%", job.progress * 100))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 32, alignment: .trailing)
                         }
-
-                        Text(job.status)
-                            .font(.system(size: 11, weight: .semibold))
+                    } else {
+                        Text(localizedStatus)
+                            .font(.caption.weight(.medium))
                             .monospacedDigit()
                             .foregroundStyle(statusColor)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(statusColor.opacity(colorScheme == .dark ? 0.18 : 0.12), in: Capsule())
+                            .background(statusColor.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                            .lineLimit(1)
                     }
 
-                    if !job.savedText.isEmpty {
-                        Text(job.savedText)
-                            .font(.system(size: 11, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(job.state == .skipped ? Color(red: 0.88, green: 0.55, blue: 0.12) : Color(red: 0.12, green: 0.70, blue: 0.44))
-                    } else if job.detectedSummary != "Queued" {
-                        Text(job.detectedSummary)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    // Always-visible >=24x24 pt Reveal button (HIG Accessibility + Touch/Pointer safe)
+                    if let target = revealURL {
+                        Button {
+                            NSWorkspace.shared.activateFileViewerSelecting([target])
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 24, minHeight: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .help("在 Finder 中顯示")
+                        .accessibilityLabel("在 Finder 中顯示 \(job.inputURL.lastPathComponent)")
                     }
                 }
             }
-
-            if job.detectedSummary != "Queued" && !job.savedText.isEmpty {
-                Text(job.detectedSummary)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.leading, 42)
-            }
-
-            if job.state == .running && !job.isPhoto && job.progress > 0 && job.progress < 1 {
-                FluidProgressBar(value: job.progress, height: 4)
-                    .padding(.leading, 42)
-                    .padding(.top, 2)
-            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(
-                    reduceTransparency
-                        ? Color(nsColor: .controlBackgroundColor)
-                        : (colorScheme == .dark
-                           ? Color.white.opacity(isHovering ? 0.08 : 0.045)
-                           : Color.white.opacity(isHovering ? 0.92 : 0.72))
-                )
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(StudioPalette.surface(colorScheme, highContrast: highContrast))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    colorScheme == .dark
-                        ? Color.white.opacity(isHovering ? 0.16 : 0.07)
-                        : Color.black.opacity(isHovering ? 0.10 : 0.05),
-                    lineWidth: 0.75
+                    isHovering
+                        ? accent.opacity(0.45)
+                        : StudioPalette.border(colorScheme, highContrast: highContrast),
+                    lineWidth: highContrast ? 1.0 : 0.75
                 )
         )
-        .animation(.easeOut(duration: 0.14), value: isHovering)
         .onHover { isHovering = $0 }
     }
 }
 
-// MARK: - Main Interface (Apple Fluid Redesign)
+// MARK: - Main Interface (Scheme B: Darkroom Drop-Bay Studio + Full Apple HIG Compliance)
 
 struct ContentView: View {
-    @StateObject private var vm = ShrinkViewModel()
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ObservedObject var vm: ShrinkViewModel
+    @Binding var showManual: Bool
 
-    @State private var showManual = false
-    @State private var showAdvancedOptions = false
-    @Namespace private var filterPillNS
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var showOptionsPopover = false
     private let dropLock = NSLock()
+
+    private var highContrast: Bool { contrast == .increased }
+    private var accent: Color { StudioPalette.accent(colorScheme, highContrast: highContrast) }
 
     private var manualURL: URL? {
         Bundle.main.url(forResource: "readme", withExtension: "txt")
@@ -3203,92 +3183,132 @@ struct ContentView: View {
         return "找不到內建說明檔案 readme.txt。"
     }
 
-    private var fluidSpring: Animation {
-        reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.36, dampingFraction: 1.0)
-    }
-
-    private var momentumSpring: Animation {
-        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.30, dampingFraction: 0.82)
-    }
-
-    private func filterTitle(_ f: JobFilter) -> String {
-        switch f {
-        case .activeAndRecent: return "進行中與最近"
-        case .shrunk: return "已壓縮"
-        case .skipped: return "已跳過"
-        case .errors: return "錯誤"
+    private var dynamicWindowTitle: String {
+        if vm.isScanningFolders {
+            return "正在掃描資料夾…"
         }
+        if vm.isProcessing {
+            return "壓縮中 — \(vm.completedCount) / \(vm.totalJobsCount)"
+        }
+        if vm.isPaused && vm.queuedCount > 0 {
+            return "已暫停（尚餘 \(vm.queuedCount) 筆）"
+        }
+        if vm.totalJobsCount > 0 {
+            return vm.totalSavedBytes > 0
+                ? "已完成 — 已省下 \(formatBytes(vm.totalSavedBytes))"
+                : "已完成（\(vm.completedCount) 筆）"
+        }
+        return "準備壓縮"
     }
 
-    private func filterCount(_ f: JobFilter) -> Int? {
-        switch f {
-        case .activeAndRecent: return nil
-        case .shrunk: return vm.shrunkCount > 0 ? vm.shrunkCount : nil
-        case .skipped: return vm.skippedCount > 0 ? vm.skippedCount : nil
-        case .errors: return vm.errorCount > 0 ? vm.errorCount : nil
-        }
-    }
-
-    private var surfaceMaterialBackground: some View {
-        Group {
-            if reduceTransparency {
-                Color(nsColor: .controlBackgroundColor)
-            } else {
-                Rectangle().fill(.regularMaterial)
-            }
-        }
+    private var transitionAnim: Animation {
+        reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.34, dampingFraction: 1.0)
     }
 
     var body: some View {
-        ZStack {
-            // Ambient Apple-crafted backdrop (subtle mint-teal / sky-blue glow matching app icon)
-            ambientBackdrop
-
-            VStack(spacing: 0) {
-                // 1. Top Unified Header (floats cleanly with macOS traffic lights)
-                topHeaderBar
-                    .padding(.top, 10)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 10)
-
-                // 2. HandBrakeCLI Auto-Setup Banner (only shown if missing)
-                if !vm.handBrakeAvailable || vm.isInstallingEngine {
-                    engineBanner
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                // 3. Sleek Translucent Settings Ribbon
-                settingsRibbon
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
-
-                // 4. Main Workspace: Morphs smoothly between Hero Drop Canvas and Active Queue
-                if vm.totalJobsCount == 0 {
-                    heroDropCanvas
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 12)
-                        .transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1.0 : 0.98)))
-                } else {
-                    VStack(spacing: 12) {
-                        compactDropStrip
-                        metricsDashboardCard
-                        filterBar
-                        queueScrollView
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 8)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-
-                // 5. Floating Translucent Bottom Dock
-                bottomActionDock
+        VStack(spacing: 0) {
+            // Optional engine banner (only when verified official HandBrakeCLI is missing)
+            if !vm.handBrakeAvailable || vm.isInstallingEngine {
+                engineBanner
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
             }
-            .animation(fluidSpring, value: vm.totalJobsCount == 0)
-            .animation(fluidSpring, value: vm.handBrakeAvailable)
+
+            // Main single-column Darkroom Studio workspace
+            if vm.totalJobsCount == 0 {
+                darkroomDropBay
+                    .padding(18)
+                    .transition(.opacity)
+            } else {
+                VStack(spacing: 12) {
+                    storageSavedRibbon
+                    filterSegmentedBar
+                    queueList
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+                .transition(.opacity)
+            }
+
+            // Bottom status bar (Finder-style read-only info ONLY — zero action buttons per macOS HIG)
+            statusFooterBar
         }
-        .frame(minWidth: 960, minHeight: 620)
+        .background(StudioPalette.canvas(colorScheme, highContrast: highContrast))
+        .animation(transitionAnim, value: vm.totalJobsCount == 0)
+        .frame(minWidth: 720, minHeight: 500)
+        .navigationTitle(dynamicWindowTitle)
+        .toolbar {
+            ToolbarItemGroup(placement: .automatic) {
+                Picker("照片格式", selection: $vm.photoFormat) {
+                    ForEach(PhotoOutputFormat.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 175)
+                .disabled(vm.isBatchSettingsLocked)
+                .help("選擇照片壓縮格式")
+
+                Picker("影片編碼器", selection: $vm.videoMode) {
+                    ForEach(VideoEncodeMode.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 215)
+                .disabled(vm.isBatchSettingsLocked)
+                .help("選擇影片編碼方式")
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showOptionsPopover.toggle()
+                } label: {
+                    Label("選項", systemImage: "slider.horizontal.3")
+                }
+                .disabled(vm.isBatchSettingsLocked)
+                .help("壓縮選項")
+                .popover(isPresented: $showOptionsPopover, arrowEdge: .bottom) {
+                    optionsPopoverContent
+                }
+
+                Button {
+                    showManual = true
+                } label: {
+                    Label("使用說明", systemImage: "book.closed")
+                }
+                .help("檢視使用說明")
+
+                // Single prominent trailing primary action (HIG Toolbars > Actions)
+                if vm.isProcessing {
+                    Button {
+                        vm.cancelBatch()
+                    } label: {
+                        Label(vm.isStopping ? "暫停中…" : "停止批次", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(StudioPalette.red(colorScheme))
+                    .disabled(vm.isStopping)
+                } else if vm.isPaused && vm.queuedCount > 0 {
+                    Button {
+                        vm.resumeBatch()
+                    } label: {
+                        Label("繼續批次", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accent)
+                } else {
+                    Button {
+                        vm.chooseFiles()
+                    } label: {
+                        Label("加入檔案…", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(accent)
+                }
+            }
+        }
         .onChange(of: vm.isTargeted) { _, targeted in
             if targeted {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -3314,102 +3334,43 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Ambient Backdrop
+    // MARK: - Options Popover
 
-    private var ambientBackdrop: some View {
-        ZStack {
-            Color(nsColor: .windowBackgroundColor)
-            if !reduceTransparency {
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.10, green: 0.78, blue: 0.68).opacity(colorScheme == .dark ? 0.14 : 0.12),
-                        Color.clear
-                    ],
-                    center: .topLeading,
-                    startRadius: 20,
-                    endRadius: 420
-                )
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.14, green: 0.56, blue: 0.94).opacity(colorScheme == .dark ? 0.12 : 0.10),
-                        Color.clear
-                    ],
-                    center: .bottomTrailing,
-                    startRadius: 20,
-                    endRadius: 440
-                )
-            }
-        }
-        .ignoresSafeArea()
-    }
+    private var optionsPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("壓縮選項")
+                .font(.headline)
 
-    // MARK: - Header Bar
-
-    private var topHeaderBar: some View {
-        HStack(spacing: 12) {
-            // App Identity Medallion
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.12, green: 0.78, blue: 0.68),
-                                Color(red: 0.14, green: 0.54, blue: 0.92)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 34, height: 34)
-                    .shadow(color: Color(red: 0.10, green: 0.60, blue: 0.78).opacity(0.28), radius: 6, y: 2)
-                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 7) {
-                    Text("SmartShrink")
-                        .font(.system(size: 18, weight: .bold, design: .rounded))
-                        .tracking(-0.4)
-                    Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+            Toggle(isOn: $vm.skipSloMoAndCinematic) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("跳過慢動作與電影級影片")
+                        .font(.body)
+                    Text("保留 >100fps 慢動作與 iPhone 電影級景深（歸入 Untouched/）")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.07), in: Capsule())
                 }
-                Text("Apple Silicon 離線照片與影片智慧壓縮 • HEIC→JPG 不保留 Depth/HDR Gain Map")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
             }
+            .toggleStyle(.switch)
 
-            Spacer()
+            Divider()
 
-            if vm.totalSavedBytes > 0 {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("已省下 \(formatBytes(vm.totalSavedBytes))")
-                        .font(.system(size: 12, weight: .semibold))
-                        .monospacedDigit()
+            Toggle(isOn: $vm.parallelVideoEncodes) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("同時轉檔 2 部影片")
+                        .font(.body)
+                    Text(vm.canUseParallelVideo
+                         ? "適用 M1–M4 Max／Ultra（2 組以上硬體編碼器）。慢速外接硬碟建議關閉。"
+                         : "僅適用「硬體 x265」模式；CPU x265 一次一部已用盡核心。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .foregroundStyle(Color(red: 0.10, green: 0.68, blue: 0.44))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(Color(red: 0.10, green: 0.72, blue: 0.46).opacity(colorScheme == .dark ? 0.20 : 0.14), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color(red: 0.10, green: 0.72, blue: 0.46).opacity(0.28), lineWidth: 0.75))
-                .transition(.scale(scale: reduceMotion ? 1.0 : 0.92).combined(with: .opacity))
             }
-
-            Button {
-                showManual = true
-            } label: {
-                Label("使用說明", systemImage: "book.closed")
-            }
-            .buttonStyle(FluidGlassButtonStyle())
+            .toggleStyle(.switch)
+            .disabled(!vm.canUseParallelVideo)
         }
-        .padding(.top, 16) // Clears hidden title bar traffic lights comfortably
+        .padding(16)
+        .frame(width: 340)
     }
 
     // MARK: - Engine Setup Banner
@@ -3419,205 +3380,72 @@ struct ContentView: View {
             if vm.isInstallingEngine {
                 ProgressView().controlSize(.small)
                 Text(vm.installStatus.isEmpty ? "正在下載官方 HandBrakeCLI…" : vm.installStatus)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.subheadline.weight(.medium))
             } else {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 18))
-                    .foregroundStyle(.orange)
+                    .font(.title3)
+                    .foregroundStyle(StudioPalette.amber(colorScheme))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(vm.unverifiedHBPathFound != nil
-                         ? "偵測到未經官方簽章的 HandBrakeCLI（已忽略），請下載官方簽章版"
-                         : "尚未安裝官方簽章影片引擎 (HandBrakeCLI) — 照片已可直接使用")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    Text(vm.installError ?? (vm.unverifiedHBPathFound != nil
-                         ? "已忽略：\(vm.unverifiedHBPathFound!)（如 Homebrew ad-hoc 版）。點擊下載並驗證官方 Developer ID 版本。"
-                         : "點擊自動下載並驗證官方 Developer ID 簽章的 HandBrakeCLI（Team 5X9DE89KYV）"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(vm.installError != nil ? .red : .secondary)
+                         ? "偵測到未經官方簽章的 HandBrakeCLI（已忽略），請下載官方版本"
+                         : "尚未安裝官方簽章影片引擎（HandBrakeCLI）— 照片已可離線使用")
+                        .font(.subheadline.weight(.semibold))
+                    Text(vm.installError ?? "自動從官方發布頁下載並驗證 Apple Developer ID（Team 5X9DE89KYV）")
+                        .font(.caption)
+                        .foregroundStyle(vm.installError != nil ? StudioPalette.red(colorScheme) : .secondary)
                 }
                 Spacer()
-                Button("Download Video Engine") {
+                Button("下載影片引擎") {
                     Task { _ = await vm.installHandBrakeCLI() }
                 }
-                .buttonStyle(FluidPrimaryButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75))
-    }
-
-    // MARK: - Translucent Settings Ribbon
-
-    private var settingsRibbon: some View {
-        let settingsLocked = vm.isBatchSettingsLocked
-        return HStack(spacing: 12) {
-            // Photo Format Picker
-            HStack(spacing: 5) {
-                Image(systemName: "photo")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.14, green: 0.58, blue: 0.92))
-                Picker("Photo Format", selection: $vm.photoFormat) {
-                    ForEach(PhotoOutputFormat.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.large)
-                .frame(width: 185)
-            }
-            .disabled(settingsLocked)
-
-            Divider().frame(height: 18)
-
-            // Video Encoder Picker
-            HStack(spacing: 5) {
-                Image(systemName: "film")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.52, green: 0.38, blue: 0.92))
-                Picker("Video Encoder", selection: $vm.videoMode) {
-                    ForEach(VideoEncodeMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .controlSize(.large)
-                .frame(width: 255)
-            }
-            .disabled(settingsLocked)
-
-            Spacer()
-
-            // Advanced Options Popover
-            Button {
-                showAdvancedOptions.toggle()
-            } label: {
-                Label("選項", systemImage: "slider.horizontal.3")
-            }
-            .buttonStyle(FluidGlassButtonStyle(prominentTint: showAdvancedOptions ? .accentColor : nil))
-            .disabled(settingsLocked)
-            .popover(isPresented: $showAdvancedOptions, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("壓縮選項")
-                        .font(.system(size: 13, weight: .semibold))
-
-                    Toggle(isOn: $vm.skipSloMoAndCinematic) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("跳過慢動作與電影級影片")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text("保留 >100fps 慢動作與 iPhone 電影級景深")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-
-                    Toggle(isOn: $vm.parallelVideoEncodes) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("同時轉檔 2 部影片")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text(vm.canUseParallelVideo
-                                 ? "適用 M1–M4 Max／Ultra（2 組以上硬體編碼器）。Pro／基本款晶片或慢速外接硬碟不會加快，建議關閉。"
-                                 : "僅適用「Hardware x265」模式；CPU x265 一次一部已用盡所有核心。")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .disabled(!vm.canUseParallelVideo)
-                }
-                .padding(16)
-                .frame(width: 320)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(surfaceMaterialBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(StudioPalette.surface(colorScheme, highContrast: highContrast), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.75),
-                    lineWidth: 0.75
-                )
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(StudioPalette.amber(colorScheme).opacity(0.45), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05), radius: 10, y: 3)
     }
 
-    // MARK: - Hero Drop Canvas (Empty State)
+    // MARK: - Empty State: Darkroom Drop-Bay
 
-    private var heroDropCanvas: some View {
+    private var darkroomDropBay: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(
-                    reduceTransparency
-                        ? Color(nsColor: .controlBackgroundColor)
-                        : (vm.isTargeted
-                           ? Color(red: 0.10, green: 0.72, blue: 0.68).opacity(colorScheme == .dark ? 0.16 : 0.11)
-                           : (colorScheme == .dark ? Color.white.opacity(0.035) : Color.white.opacity(0.58)))
+                    vm.isTargeted
+                        ? accent.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                        : StudioPalette.surface(colorScheme, highContrast: highContrast)
                 )
 
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    vm.isTargeted
-                        ? Color(red: 0.10, green: 0.74, blue: 0.66)
-                        : (colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)),
-                    style: StrokeStyle(lineWidth: vm.isTargeted ? 2.2 : 1.2, dash: vm.isTargeted ? [] : [8, 6])
+                    vm.isTargeted ? accent : StudioPalette.border(colorScheme, highContrast: highContrast),
+                    style: StrokeStyle(lineWidth: vm.isTargeted ? 2 : 1, dash: vm.isTargeted ? [] : [7, 5])
                 )
 
             VStack(spacing: 16) {
                 if vm.isScanningFolders {
-                    ProgressView()
-                        .controlSize(.large)
+                    ProgressView().controlSize(.large)
                     Text(vm.scanProgressText.isEmpty ? "正在掃描資料夾…" : vm.scanProgressText)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.headline)
                         .monospacedDigit()
                 } else {
-                    // Floating Icon Medallion (lifts toward cursor on drag-over — Principle 8)
-                    ZStack {
-                        Circle()
-                            .fill(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.12, green: 0.78, blue: 0.68).opacity(vm.isTargeted ? 0.30 : 0.16),
-                                        Color(red: 0.14, green: 0.54, blue: 0.92).opacity(vm.isTargeted ? 0.30 : 0.16)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 78, height: 78)
-
-                        Image(systemName: vm.isTargeted ? "arrow.down.circle.fill" : "photo.stack.fill")
-                            .font(.system(size: 32, weight: .medium))
-                            .foregroundStyle(
-                                LinearGradient(
-                                    colors: [
-                                        Color(red: 0.08, green: 0.72, blue: 0.65),
-                                        Color(red: 0.12, green: 0.54, blue: 0.92)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .offset(y: (vm.isTargeted && !reduceMotion) ? -4 : 0)
-                    }
-                    .scaleEffect((vm.isTargeted && !reduceMotion) ? 1.08 : 1.0)
-                    .animation(momentumSpring, value: vm.isTargeted)
+                    Image(systemName: vm.isTargeted ? "arrow.down.circle.fill" : "photo.on.rectangle.angled")
+                        .font(.system(size: 38, weight: .regular))
+                        .foregroundStyle(vm.isTargeted ? accent : .secondary)
+                        .accessibilityHidden(true)
 
                     VStack(spacing: 6) {
-                        Text(vm.isTargeted ? "放開以開始智慧壓縮" : "拖曳照片、影片或資料夾至此")
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
-                            .tracking(-0.3)
+                        Text(vm.isTargeted ? "放開以開始壓縮" : "將照片、影片或整個資料夾拖曳至此")
+                            .font(.title2.weight(.semibold))
 
-                        Text("壓縮成品輸出至 Exported/（原檔留原位）• 略過／RAW／Live Photo／非媒體歸入 Untouched/ • 錯誤歸入 Error/")
-                            .font(.system(size: 12))
+                        Text("成品輸出至 Exported/（原檔保留原位）· 略過／RAW／Live Photo 歸入 Untouched/ · 錯誤歸入 Error/")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
@@ -3625,318 +3453,220 @@ struct ContentView: View {
                     Button {
                         vm.chooseFiles()
                     } label: {
-                        Label("選擇檔案或資料夾…", systemImage: "plus.circle.fill")
+                        Label("選擇檔案或資料夾…", systemImage: "folder.badge.plus")
                     }
-                    .buttonStyle(FluidPrimaryButtonStyle())
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(accent)
 
-                    // Clean Format Chips
                     HStack(spacing: 6) {
                         ForEach(["HEIC", "JPG", "PNG", "TIFF", "MP4", "MOV", "MKV"], id: \.self) { fmt in
                             Text(fmt)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .tracking(0.4)
+                                .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.055), in: Capsule())
+                                .background(Color.primary.opacity(0.06), in: Capsule())
                         }
                     }
-                    .padding(.top, 2)
                 }
             }
-            .padding(28)
+            .padding(32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .scaleEffect((vm.isTargeted && !reduceMotion) ? 1.008 : 1.0)
-        .animation(momentumSpring, value: vm.isTargeted)
         .onDrop(of: [.fileURL], isTargeted: $vm.isTargeted, perform: handleDrop)
     }
 
-    // MARK: - Compact Drop Strip (Active State)
+    // MARK: - Active State: Storage Saved Ribbon (Single Metric Source — Zero Duplication)
 
-    private var compactDropStrip: some View {
-        HStack(spacing: 10) {
-            if vm.isScanningFolders {
-                ProgressView().controlSize(.small)
-                Text(vm.scanProgressText.isEmpty ? "正在掃描資料夾…" : vm.scanProgressText)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .monospacedDigit()
-            } else {
-                Image(systemName: vm.isTargeted ? "arrow.down.circle.fill" : "plus.rectangle.on.folder")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(vm.isTargeted ? Color(red: 0.10, green: 0.72, blue: 0.65) : .secondary)
-                Text(vm.isTargeted ? "放開以加入目前佇列" : "可繼續拖曳更多照片、影片或資料夾至此")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(vm.isTargeted ? .primary : .secondary)
-            }
-            Spacer()
-            Button {
-                vm.chooseFiles()
-            } label: {
-                Label("加入檔案…", systemImage: "plus")
-            }
-            .buttonStyle(FluidGlassButtonStyle())
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(
-                    vm.isTargeted
-                        ? Color(red: 0.10, green: 0.72, blue: 0.66).opacity(0.14)
-                        : (colorScheme == .dark ? Color.white.opacity(0.04) : Color.white.opacity(0.55))
-                )
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    vm.isTargeted ? Color(red: 0.10, green: 0.72, blue: 0.66) : Color.primary.opacity(0.10),
-                    style: StrokeStyle(lineWidth: vm.isTargeted ? 1.6 : 1, dash: vm.isTargeted ? [] : [6, 5])
-                )
-        )
-        .animation(momentumSpring, value: vm.isTargeted)
-        .onDrop(of: [.fileURL], isTargeted: $vm.isTargeted, perform: handleDrop)
-    }
-
-    // MARK: - Live Metrics Hero Card
-
-    private var metricsDashboardCard: some View {
-        VStack(spacing: 10) {
+    private var storageSavedRibbon: some View {
+        VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 16) {
+                // Single hero metric (SF Pro Rounded .largeTitle, zero gradient text)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("已節省空間")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Text(vm.totalSavedBytes > 0 ? formatBytes(vm.totalSavedBytes) : "0 KB")
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
-                        .tracking(-0.5)
+                        .font(.system(.largeTitle, design: .rounded).weight(.bold))
                         .monospacedDigit()
-                        .foregroundStyle(
-                            vm.totalSavedBytes > 0
-                                ? AnyShapeStyle(LinearGradient(
-                                    colors: [Color(red: 0.08, green: 0.72, blue: 0.46), Color(red: 0.10, green: 0.64, blue: 0.74)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                  ))
-                                : AnyShapeStyle(Color.secondary)
-                        )
+                        .foregroundStyle(vm.totalSavedBytes > 0 ? accent : .secondary)
                 }
 
-                Divider().frame(height: 32)
+                Divider().frame(height: 36)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("整體進度")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                // Progress + 3-bucket breakdown
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text("\(vm.completedCount) / \(vm.totalJobsCount)")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                        Text("進度 \(vm.completedCount) / \(vm.totalJobsCount)")
+                            .font(.headline)
                             .monospacedDigit()
                         Text(String(format: "(%.0f%%)", vm.overallProgress * 100))
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.subheadline)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 12) {
+                        Label("Exported \(vm.shrunkCount)", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(accent)
+                        Label("Untouched \(vm.skippedCount)", systemImage: "arrow.uturn.right.circle.fill")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(StudioPalette.amber(colorScheme))
+                        if vm.errorCount > 0 {
+                            Label("Error \(vm.errorCount)", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(StudioPalette.red(colorScheme))
+                        }
                     }
                 }
 
                 Spacer()
 
-                // Compact Status Metric Pills
+                // Secondary batch controls (placed in top functional area, NEVER bottom bar)
                 HStack(spacing: 8) {
-                    statPill(title: "已壓縮", count: vm.shrunkCount, color: Color(red: 0.12, green: 0.72, blue: 0.45))
-                    statPill(title: "已跳過", count: vm.skippedCount, color: Color(red: 0.90, green: 0.56, blue: 0.12))
-                    if vm.errorCount > 0 {
-                        statPill(title: "錯誤", count: vm.errorCount, color: Color(red: 0.90, green: 0.28, blue: 0.26))
+                    if vm.isScanningFolders {
+                        ProgressView().controlSize(.small)
+                        Text(vm.scanProgressText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            vm.chooseFiles()
+                        } label: {
+                            Label("加入更多…", systemImage: "plus")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if !vm.isProcessing && !vm.isStopping && vm.isPaused && vm.queuedCount > 0 {
+                        Button("取消剩餘佇列") {
+                            vm.discardPausedQueue()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(StudioPalette.red(colorScheme))
+                    }
+
+                    if !vm.isProcessing && !vm.isStopping && vm.canUndoLastMove {
+                        Button {
+                            vm.undoLastMoves()
+                        } label: {
+                            Label("復原上次搬移", systemImage: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if !vm.isProcessing && !vm.isStopping && vm.completedCount > 0 {
+                        Button("清空已完成") {
+                            vm.clearFinished()
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
             if vm.isProcessing || vm.completedCount < vm.totalJobsCount {
-                FluidProgressBar(value: vm.overallProgress, height: 6)
+                ProgressView(value: vm.overallProgress)
+                    .progressViewStyle(.linear)
+                    .tint(accent)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(surfaceMaterialBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.12) : Color.white.opacity(0.75),
-                    lineWidth: 0.75
-                )
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(vm.isTargeted ? accent.opacity(colorScheme == .dark ? 0.14 : 0.08) : StudioPalette.surface(colorScheme, highContrast: highContrast))
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.18 : 0.04), radius: 8, y: 2)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(vm.isTargeted ? accent : StudioPalette.border(colorScheme, highContrast: highContrast), lineWidth: vm.isTargeted ? 1.5 : 0.75)
+        )
+        .onDrop(of: [.fileURL], isTargeted: $vm.isTargeted, perform: handleDrop)
     }
 
-    private func statPill(title: String, count: Int, color: Color) -> some View {
-        VStack(spacing: 1) {
-            Text("\(count)")
-                .font(.system(size: 14, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(color)
-            Text(title)
-                .font(.system(size: 10, weight: .medium))
+    // MARK: - Native Segmented Filter Bar
+
+    private var filterSegmentedBar: some View {
+        HStack {
+            Picker("篩選", selection: $vm.filter) {
+                Text("進行中與最近").tag(JobFilter.activeAndRecent)
+                Text(vm.shrunkCount > 0 ? "Exported (\(vm.shrunkCount))" : "Exported").tag(JobFilter.shrunk)
+                Text(vm.skippedCount > 0 ? "Untouched (\(vm.skippedCount))" : "Untouched").tag(JobFilter.skipped)
+                Text(vm.errorCount > 0 ? "Error (\(vm.errorCount))" : "Error").tag(JobFilter.errors)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 480)
+
+            Spacer()
+
+            Text("拖放更多資料夾至此視窗即可加入佇列")
+                .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(color.opacity(colorScheme == .dark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    // MARK: - Sliding Filter Bar (matchedGeometryEffect)
+    // MARK: - Virtualized Queue List
 
-    private var filterBar: some View {
-        HStack(spacing: 4) {
-            ForEach(JobFilter.allCases) { tab in
-                let isSelected = (vm.filter == tab)
-                Button {
-                    withAnimation(fluidSpring) {
-                        vm.filter = tab
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(filterTitle(tab))
-                            .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
-                        if let c = filterCount(tab) {
-                            Text("\(c)")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .monospacedDigit()
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    (isSelected ? Color.primary.opacity(0.10) : Color.primary.opacity(0.06)),
-                                    in: Capsule()
-                                )
-                        }
-                    }
-                    .foregroundStyle(isSelected ? .primary : .secondary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7.5)
-                    .background {
-                        if isSelected {
-                            Capsule()
-                                .fill(colorScheme == .dark ? Color.white.opacity(0.14) : Color.white)
-                                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.07), radius: 3, y: 1)
-                                .matchedGeometryEffect(id: "activeFilterPill", in: filterPillNS)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer()
-        }
-        .padding(3)
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045), in: Capsule())
-    }
-
-    // MARK: - Virtualized Card Queue
-
-    private var queueScrollView: some View {
+    private var queueList: some View {
         ScrollView {
-            LazyVStack(spacing: 7) {
+            LazyVStack(spacing: 6) {
                 ForEach(vm.visibleJobs) { job in
-                    JobRowCard(job: job)
+                    StudioJobRow(job: job)
                 }
 
                 if vm.totalMatchingFilter > vm.visibleJobs.count {
-                    Button {
+                    Button("顯示更多 500 筆（目前 \(vm.visibleJobs.count) / \(vm.totalMatchingFilter)）") {
                         vm.showMoreRows()
-                    } label: {
-                        Text("目前顯示 \(vm.visibleJobs.count) / \(vm.totalMatchingFilter) 筆 — 載入更多 500 筆")
-                            .font(.system(size: 12, weight: .semibold))
-                            .monospacedDigit()
                     }
-                    .buttonStyle(FluidGlassButtonStyle())
+                    .buttonStyle(.bordered)
                     .padding(.vertical, 8)
                 }
             }
             .padding(.vertical, 2)
         }
-        .scrollIndicators(.automatic)
+        .onDrop(of: [.fileURL], isTargeted: $vm.isTargeted, perform: handleDrop)
     }
 
-    // MARK: - Translucent Bottom Action Dock
+    // MARK: - Finder-Style Status Bar (Read-Only Info Only)
 
-    private var bottomActionDock: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(
-                        vm.isProcessing
-                            ? Color(red: 0.14, green: 0.56, blue: 0.94)
-                            : (vm.isPaused && vm.queuedCount > 0
-                                ? Color(red: 0.90, green: 0.56, blue: 0.12)
-                                : Color(red: 0.12, green: 0.72, blue: 0.45))
-                    )
-                    .frame(width: 7, height: 7)
-                Text(
-                    vm.isPaused && vm.queuedCount > 0
-                        ? "已暫停 — 已保留佇列與進度（尚餘 \(vm.queuedCount) 筆，可點擊「繼續批次」恢復）"
-                        : (vm.hbPath != nil
-                            ? "Apple Silicon 硬體加速就緒（ImageIO + HandBrakeCLI）"
-                            : "Apple Silicon 照片引擎就緒（影片引擎將於首次使用時自動下載）")
-                )
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
+    private var statusFooterBar: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(vm.isProcessing ? accent : (vm.isPaused && vm.queuedCount > 0 ? StudioPalette.amber(colorScheme) : .secondary.opacity(0.5)))
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+
+            Text(
+                vm.isPaused && vm.queuedCount > 0
+                    ? "已暫停 — 尚餘 \(vm.queuedCount) 筆排隊中，點擊工具列「繼續批次」恢復"
+                    : (vm.hbPath != nil
+                        ? "Apple Silicon 硬體加速就緒（ImageIO + 官方簽章 HandBrakeCLI）"
+                        : "照片離線引擎就緒（影片引擎將於首次需要時自動下載）")
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
 
             Spacer()
 
-            if vm.isProcessing || vm.queuedCount > 0 || vm.isPaused {
-                Button {
-                    vm.cancelBatch()
-                } label: {
-                    Label(vm.isStopping ? "正在暫停…" : "停止批次", systemImage: "stop.circle.fill")
-                }
-                .buttonStyle(FluidGlassButtonStyle(prominentTint: .red))
-                .disabled(!vm.isProcessing || vm.isStopping)
-
-                Button {
-                    vm.resumeBatch()
-                } label: {
-                    Label("繼續批次", systemImage: "play.circle.fill")
-                }
-                .buttonStyle(FluidPrimaryButtonStyle())
-                .disabled(vm.isProcessing || vm.isStopping || vm.queuedCount == 0)
-
-                if !vm.isProcessing && !vm.isStopping && vm.isPaused && vm.queuedCount > 0 {
-                    Button {
-                        vm.discardPausedQueue()
-                    } label: {
-                        Label("取消剩餘佇列", systemImage: "xmark.circle")
-                    }
-                    .buttonStyle(FluidGlassButtonStyle(prominentTint: .red))
-                }
-            }
-
-            if !vm.isProcessing && !vm.isStopping && vm.canUndoLastMove {
-                Button {
-                    vm.undoLastMoves()
-                } label: {
-                    Label("復原上次搬移", systemImage: "arrow.uturn.backward.circle")
-                }
-                .buttonStyle(FluidGlassButtonStyle(prominentTint: .orange))
-            }
-
-            if !vm.isProcessing && !vm.isStopping && vm.totalJobsCount > 0 {
-                Button {
-                    vm.clearFinished()
-                } label: {
-                    Label("清空列表", systemImage: "trash")
-                }
-                .buttonStyle(FluidGlassButtonStyle())
+            if vm.parallelVideoEncodes && vm.canUseParallelVideo {
+                Text("2× 硬體影片並行")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 11)
-        .background(surfaceMaterialBackground)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 7)
+        .background(StudioPalette.surface(colorScheme, highContrast: highContrast))
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06))
-                .frame(height: 0.5)
+            Divider()
         }
     }
 
@@ -3946,7 +3676,7 @@ struct ContentView: View {
         VStack(spacing: 14) {
             HStack {
                 Label("SmartShrink 使用說明", systemImage: "book.closed.fill")
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                    .font(.headline)
                 Spacer()
                 if let url = manualURL {
                     Button {
@@ -3954,24 +3684,25 @@ struct ContentView: View {
                     } label: {
                         Label("用文字編輯開啟", systemImage: "arrow.up.forward.square")
                     }
-                    .buttonStyle(FluidGlassButtonStyle())
+                    .buttonStyle(.bordered)
                 }
                 Button("關閉") {
                     showManual = false
                 }
                 .keyboardShortcut(.cancelAction)
-                .buttonStyle(FluidPrimaryButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .tint(accent)
             }
             ScrollView {
                 Text(manualText)
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(.callout, design: .monospaced))
                     .lineSpacing(3)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
             }
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75))
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(StudioPalette.border(colorScheme, highContrast: highContrast), lineWidth: 0.75))
         }
         .padding(20)
         .frame(minWidth: 680, minHeight: 520)
@@ -4034,12 +3765,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct SmartShrinkApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var vm = ShrinkViewModel()
+    @State private var showManual = false
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(vm: vm, showManual: $showManual)
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("加入檔案或資料夾…") {
+                    vm.chooseFiles()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button("復原上次搬移") {
+                    vm.undoLastMoves()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(vm.isProcessing || vm.isStopping || !vm.canUndoLastMove)
+            }
+            CommandMenu("批次") {
+                Button("停止批次") {
+                    vm.cancelBatch()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!vm.isProcessing || vm.isStopping)
+
+                Button("繼續批次") {
+                    vm.resumeBatch()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(vm.isProcessing || vm.isStopping || vm.queuedCount == 0)
+
+                Button("取消剩餘佇列") {
+                    vm.discardPausedQueue()
+                }
+                .disabled(vm.isProcessing || vm.isStopping || !vm.isPaused || vm.queuedCount == 0)
+
+                Divider()
+
+                Button("清空已完成項目") {
+                    vm.clearFinished()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(vm.isProcessing || vm.isStopping || vm.completedCount == 0)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("顯示：進行中與最近") { vm.filter = .activeAndRecent }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("顯示：Exported") { vm.filter = .shrunk }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("顯示：Untouched") { vm.filter = .skipped }
+                    .keyboardShortcut("3", modifiers: .command)
+                Button("顯示：Error") { vm.filter = .errors }
+                    .keyboardShortcut("4", modifiers: .command)
+            }
+            CommandGroup(replacing: .help) {
+                Button("SmartShrink 使用說明") {
+                    showManual = true
+                }
+                .keyboardShortcut("?", modifiers: .command)
+            }
+        }
     }
 }
